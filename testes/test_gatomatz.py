@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import os
 import re
 import sys
@@ -14,6 +15,7 @@ from PIL import Image, ImageChops, ImageOps
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 APP_DIR = os.path.join(PROJECT_ROOT, "programa")
 sys.path.insert(0, APP_DIR)
+gc.disable()  # each test opens a Tk window; a background thread freeing an old one aborts Python (Tcl_AsyncDelete)
 
 WS_EX_TOPMOST = 0x00000008
 WS_EX_TOOLWINDOW = 0x00000080

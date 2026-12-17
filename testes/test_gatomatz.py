@@ -1,0 +1,1862 @@
+"""Contract, behavior, and Win32 integration tests for GatoMatz. Run: python -m unittest discover -s testes"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+import time
+import tkinter as tk
+import unittest
+
+from PIL import Image, ImageChops, ImageOps
+
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+APP_DIR = os.path.join(PROJECT_ROOT, "programa")
+sys.path.insert(0, APP_DIR)
+
+WS_EX_TOPMOST = 0x00000008
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
+WS_EX_NOACTIVATE = 0x08000000
+
+EXPECTED_ANIMATIONS = (
+    "idle_sit",
+    "idle_look_around",
+    "sit_transition",
+    "walk",
+    "trot_run",
+    "climb_edge",
+    "jump",
+    "sleep",
+    "groom",
+    "dragged",
+    "taskbar_rest",
+    "edge_peek",
+    "corner_stretch",
+    "edge_react",
+    "scratch_edge",
+    "play_yarn",
+    "chase_butterfly",
+    "loaf_knead",
+    "hover_purr",
+    "hover_curious",
+    "hover_chase_paw",
+    "hover_stretch",
+    "click_meow",
+    "click_happy_hop",
+    "click_belly_roll",
+    "click_holy_blessing",
+)
+
+EXPECTED_FRAME_COUNTS = {
+    "idle_sit": 192,
+    "idle_look_around": 192,
+    "sit_transition": 72,
+    "walk": 128,
+    "trot_run": 111,
+    "climb_edge": 115,
+    "jump": 144,
+    "sleep": 270,
+    "groom": 144,
+    "dragged": 77,
+    "taskbar_rest": 227,
+    "edge_peek": 157,
+    "corner_stretch": 202,
+    "edge_react": 144,
+    "scratch_edge": 121,
+    "play_yarn": 136,
+    "chase_butterfly": 128,
+    "loaf_knead": 144,
+    "hover_purr": 195,
+    "hover_curious": 180,
+    "hover_chase_paw": 83,
+    "hover_stretch": 202,
+    "click_meow": 209,
+    "click_happy_hop": 87,
+    "click_belly_roll": 224,
+    "click_holy_blessing": 267,
+}
+
+GROUNDED_ANIMATIONS = (
+    "idle_sit",
+    "idle_look_around",
+    "sit_transition",
+    "walk",
+    "trot_run",
+    "sleep",
+    "groom",
+    "taskbar_rest",
+    "edge_peek",
+    "corner_stretch",
+    "edge_react",
+    "scratch_edge",
+    "play_yarn",
+    "chase_butterfly",
+    "loaf_knead",
+    "hover_purr",
+    "hover_curious",
+    "hover_chase_paw",
+    "hover_stretch",
+    "click_meow",
+    "click_holy_blessing",
+)
+
+EXPECTED_VFX = (
+    "heart",
+    "star",
+    "note",
+    "zzz",
+    "question",
+    "sparkle",
+    "swish",
+    "cross_glow",
+)
+
+
+def _foreground_bbox_and_area(
+    img: Image.Image, alpha_threshold: int = 16
+) -> tuple[tuple[int, int, int, int], int]:
+    """Return bounding box (left, top, right, bottom_inclusive) and pixel area of visible RGBA pixels."""
+    rgba = img if img.mode == "RGBA" else img.convert("RGBA")
+    w, h = rgba.size
+    pix = rgba.load()
+    min_x, min_y = w, h
+    max_x, max_y = -1, -1
+    area = 0
+    for y in range(h):
+        for x in range(w):
+            if pix[x, y][3] >= alpha_threshold:
+                area += 1
+                if x < min_x:
+                    min_x = x
+                if y < min_y:
+                    min_y = y
+                if x > max_x:
+                    max_x = x
+                if y > max_y:
+                    max_y = y
+    return (min_x, min_y, max_x, max_y), area
+
+
+def _find_single_pixel_alpha_holes(
+    img: Image.Image, solid_alpha: int = 180
+) -> list[tuple[int, int]]:
+    """Return isolated completely-transparent pinholes enclosed on all sides by solid pixels."""
+    rgba = img if img.mode == "RGBA" else img.convert("RGBA")
+    w, h = rgba.size
+    pix = rgba.load()
+    holes: list[tuple[int, int]] = []
+    for y in range(1, h - 1):
+        for x in range(1, w - 1):
+            if pix[x, y][3] == 0:
+                if (
+                    pix[x - 1, y][3] >= solid_alpha
+                    and pix[x + 1, y][3] >= solid_alpha
+                    and pix[x, y - 1][3] >= solid_alpha
+                    and pix[x, y + 1][3] >= solid_alpha
+                ):
+                    holes.append((x, y))
+    return holes
+
+
+def _find_magenta_fringe(img: Image.Image) -> list[tuple[int, int, tuple[int, int, int, int]]]:
+    """Return visible foreground pixels that look like accidental magenta chroma fringe."""
+    rgba = img if img.mode == "RGBA" else img.convert("RGBA")
+    w, h = rgba.size
+    pix = rgba.load()
+    bad = []
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = pix[x, y]
+            if a >= 16 and r >= 180 and g <= 70 and b >= 180:
+                bad.append((x, y, (r, g, b, a)))
+    return bad
+
+
+def _sampled(frames, n: int = 8) -> list[Image.Image]:
+    """n frames spread over the animation: these pixel checks are too slow for all 4151."""
+    return [frames[i * len(frames) // n] for i in range(n)]
+
+
+class TestSpritesContract(unittest.TestCase):
+    """Verify the 3D sprite pack contract, proportions, VFX, and tray icon."""
+
+    def test_size_presets_and_default(self) -> None:
+        import sprites
+
+        self.assertEqual(sprites.SIZE_PRESETS, {"small": 110, "medium": 150, "large": 196})
+        self.assertEqual(sprites.DEFAULT_SIZE, "medium")
+
+        for name, px in sprites.SIZE_PRESETS.items():
+            pack = sprites.build_all_sprites(size_name=name)
+            sample = pack["idle_sit"]["right"][0]
+            self.assertEqual(sample.mode, "RGBA")
+            self.assertEqual(sample.size, (px, px), f"Preset {name} gave wrong dimensions")
+
+    def test_animations_complete_distinct_and_mirrored(self) -> None:
+        import sprites
+
+        self.assertEqual(set(sprites.ANIMATION_KEYS), set(EXPECTED_ANIMATIONS))
+        self.assertEqual(len(sprites.ANIMATION_KEYS), 26)
+        self.assertEqual(sprites.ANIM_FRAME_COUNTS, EXPECTED_FRAME_COUNTS)
+
+        target_px = sprites.SIZE_PRESETS["medium"]
+        expected_size = (target_px, target_px)
+        all_sprites = sprites.build_all_sprites(size_name="medium")
+
+        for anim in EXPECTED_ANIMATIONS:
+            self.assertIn(anim, all_sprites, f"Missing animation {anim}")
+            anim_dict = all_sprites[anim]
+            self.assertIn("right", anim_dict, f"{anim} missing 'right' frames")
+            self.assertIn("left", anim_dict, f"{anim} missing 'left' frames")
+
+            right_frames = anim_dict["right"]
+            left_frames = anim_dict["left"]
+            expected_n = EXPECTED_FRAME_COUNTS[anim]
+            self.assertGreaterEqual(len(right_frames), sprites.MASTER_FPS // 2, f"{anim} is shorter than half a second")
+            self.assertEqual(len(right_frames), expected_n, f"{anim} frame count mismatch")
+            self.assertEqual(len(right_frames), len(left_frames), f"{anim} left/right frame count mismatch")
+            right_frames, left_frames = _sampled(right_frames), _sampled(left_frames)
+
+            for idx, (r_frame, l_frame) in enumerate(zip(right_frames, left_frames)):
+                self.assertEqual(r_frame.mode, "RGBA", f"{anim}[{idx}] must be RGBA")
+                self.assertEqual(r_frame.size, expected_size, f"{anim}[{idx}] wrong size")
+                self.assertEqual(l_frame.mode, "RGBA")
+                self.assertEqual(l_frame.size, expected_size)
+
+                for cx, cy in ((0, 0), (target_px - 1, 0), (0, target_px - 1), (target_px - 1, target_px - 1)):
+                    self.assertEqual(
+                        r_frame.getpixel((cx, cy))[3],
+                        0,
+                        f"{anim}[{idx}] corner {(cx, cy)} must be transparent",
+                    )
+
+                holes = _find_single_pixel_alpha_holes(r_frame)
+                self.assertEqual(
+                    holes,
+                    [],
+                    f"{anim}[{idx}] has transparent 1-2px hole(s) enclosed in foreground: {holes}",
+                )
+                fringe = _find_magenta_fringe(r_frame)
+                self.assertEqual(
+                    fringe,
+                    [],
+                    f"{anim}[{idx}] has magenta fringe pixels: {fringe[:5]}",
+                )
+
+                # Left frame must be a clean horizontal mirror of right frame
+                mirrored = ImageOps.mirror(r_frame)
+                self.assertIsNone(
+                    ImageChops.difference(mirrored, l_frame).getbbox(),
+                    f"{anim}[{idx}] left frame is not an exact horizontal mirror of right frame",
+                )
+
+            # Pixel diff check: ensure consecutive frames are genuinely distinct
+            distinct_pairs = 0
+            for i in range(len(right_frames)):
+                j = (i + 1) % len(right_frames)
+                if ImageChops.difference(right_frames[i], right_frames[j]).getbbox() is not None:
+                    distinct_pairs += 1
+            self.assertGreaterEqual(
+                distinct_pairs,
+                len(right_frames) - 1,
+                f"Animation {anim} has duplicate/static consecutive frames",
+            )
+
+    def test_proportional_consistency_baseline_and_area(self) -> None:
+        import sprites
+
+        target_px = sprites.SIZE_PRESETS["medium"]  # 150
+        all_sprites = sprites.build_all_sprites(size_name="medium")
+        baselines: dict[str, list[int]] = {}
+        areas: dict[str, float] = {}
+        widths: dict[str, float] = {}
+        heights: dict[str, float] = {}
+
+        for anim in EXPECTED_ANIMATIONS:
+            frames = _sampled(all_sprites[anim]["right"])
+            anim_areas = []
+            anim_widths = []
+            anim_heights = []
+            anim_bottoms = []
+            for frame in frames:
+                (min_x, min_y, max_x, max_y), area = _foreground_bbox_and_area(frame)
+                self.assertGreater(area, 160, f"{anim} has unreasonably tiny foreground area {area}")
+                anim_areas.append(area)
+                anim_widths.append(max_x - min_x + 1)
+                anim_heights.append(max_y - min_y + 1)
+                anim_bottoms.append(max_y)
+            areas[anim] = sum(anim_areas) / len(anim_areas)
+            widths[anim] = sum(anim_widths) / len(anim_widths)
+            heights[anim] = sum(anim_heights) / len(anim_heights)
+            if anim in GROUNDED_ANIMATIONS:
+                baselines[anim] = anim_bottoms
+
+        self.assertEqual(sprites.GROUND_Y_RATIO, 0.95)
+        expected_ground_y = sprites.ground_y_for_size(target_px)
+        for anim, b_list in baselines.items():
+            for f_idx, bottom_y in enumerate(b_list):
+                self.assertLessEqual(
+                    abs(bottom_y - expected_ground_y),
+                    0.04 * target_px,
+                    f"Grounded pose {anim}[{f_idx}] bottom_y={bottom_y} deviates >4% from ground_y_for_size({target_px})={expected_ground_y}",
+                )
+
+        # Side-profile walk/trot_run sprites must have a compact feline muzzle (no elongated dog beak)
+        for anim in ("walk", "trot_run"):
+            for f_idx, frame in enumerate(_sampled(all_sprites[anim]["right"])):
+                pix = frame.load()
+                rows: dict[int, tuple[int, int]] = {}
+                for y in range(target_px):
+                    xs = [x for x in range(target_px) if pix[x, y][3] >= 180]
+                    if xs:
+                        rows[y] = (min(xs), max(xs))
+                head_ys = [y for y in sorted(rows) if y <= int(target_px * 0.65)]
+                self.assertTrue(head_ys, f"{anim}[{f_idx}] missing head rows")
+                max_face_x = max(rows[y][1] for y in head_ys)
+                eye_band_ys = [
+                    y for y in head_ys if int(target_px * 0.55) <= y <= int(target_px * 0.59)
+                ]
+                self.assertTrue(eye_band_ys, f"{anim}[{f_idx}] missing eye band rows")
+                eye_band_x = max(rows[y][1] for y in eye_band_ys)
+                protrusion = max_face_x - eye_band_x
+                near_tip_rows = sum(1 for y in head_ys if rows[y][1] >= max_face_x - 3)
+                self.assertLessEqual(
+                    protrusion,
+                    0.06 * target_px,
+                    f"{anim}[{f_idx}] protrudes {protrusion}px past eye band (dog-snout regression)",
+                )
+                self.assertGreaterEqual(
+                    near_tip_rows,
+                    5,
+                    f"{anim}[{f_idx}] front muzzle profile too thin/beak-like ({near_tip_rows} rows)",
+                )
+
+        ref_area = areas["idle_sit"]
+        for anim, avg_area in areas.items():
+            ratio = avg_area / ref_area
+            self.assertGreaterEqual(ratio, 0.45, f"{anim} looks too shrunk compared to idle_sit (ratio={ratio:.2f})")
+            self.assertLessEqual(ratio, 1.85, f"{anim} looks ballooned/chubby compared to idle_sit (ratio={ratio:.2f})")
+            self.assertLessEqual(widths[anim], target_px - 2, f"{anim} width {widths[anim]:.1f} overflows frame")
+            self.assertLessEqual(heights[anim], target_px - 2, f"{anim} height {heights[anim]:.1f} overflows frame")
+
+    def test_v5_yarn_and_butterfly_prop_pixels(self) -> None:
+        import sprites
+
+        target_px = sprites.SIZE_PRESETS["medium"]
+        all_sprites = sprites.build_all_sprites(size_name="medium")
+        for f_idx, frame in enumerate(_sampled(all_sprites["play_yarn"]["right"])):
+            pix = frame.load()
+            coral_pixels = sum(
+                1
+                for y in range(target_px)
+                for x in range(target_px)
+                for r, g, b, a in (pix[x, y],)
+                if a >= 40 and r >= 165 and g <= 155 and b <= 135 and (r - b) >= 75
+            )
+            self.assertGreaterEqual(
+                coral_pixels,
+                10,
+                f"play_yarn[{f_idx}] missing vibrant coral yarn pixels (found {coral_pixels})",
+            )
+
+        for f_idx, frame in enumerate(_sampled(all_sprites["chase_butterfly"]["right"])):
+            pix = frame.load()
+            gold_pixels = sum(
+                1
+                for y in range(int(target_px * 0.65))
+                for x in range(target_px // 2, target_px)
+                for r, g, b, a in (pix[x, y],)
+                if a >= 40 and r >= 210 and g >= 170 and b <= 170
+            )
+            sky_pixels = sum(
+                1
+                for y in range(int(target_px * 0.65))
+                for x in range(target_px // 2, target_px)
+                for r, g, b, a in (pix[x, y],)
+                if a >= 40 and b >= 165 and r <= 200 and g >= 125
+            )
+            self.assertGreaterEqual(
+                gold_pixels,
+                4,
+                f"chase_butterfly[{f_idx}] missing golden butterfly pixels (found {gold_pixels})",
+            )
+            self.assertGreaterEqual(
+                sky_pixels,
+                3,
+                f"chase_butterfly[{f_idx}] missing sky-blue butterfly pixels (found {sky_pixels})",
+            )
+
+    def test_vfx_sprites_and_tray_icon(self) -> None:
+        import sprites
+
+        vfx = sprites.build_vfx_sprites(size_name="medium")
+        self.assertEqual(set(vfx.keys()), set(EXPECTED_VFX))
+        for key in EXPECTED_VFX:
+            self.assertIn(key, vfx, f"Missing VFX sprite {key}")
+            img = vfx[key]
+            self.assertEqual(img.mode, "RGBA", f"VFX {key} must be RGBA")
+            w, h = img.size
+            for cx, cy in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)):
+                self.assertEqual(
+                    img.getpixel((cx, cy))[3],
+                    0,
+                    f"VFX {key} corner {(cx, cy)} must have alpha == 0",
+                )
+            pix = img.load()
+            opaque_count = 0
+            for py in range(h):
+                for px in range(w):
+                    r, g, b, a = pix[px, py]
+                    self.assertTrue(0 <= a <= 255)
+                    if a >= 128:
+                        opaque_count += 1
+            self.assertGreater(opaque_count, 6, f"VFX {key} has no visible opaque pixels")
+
+        ico_path = str(sprites.TRAY_ICON_PATH)
+        self.assertTrue(os.path.isfile(ico_path), f"Missing tray icon at {ico_path}")
+        with Image.open(ico_path) as ico:
+            self.assertEqual(ico.format, "ICO")
+            self.assertGreaterEqual(ico.size[0], 16)
+            self.assertGreaterEqual(ico.size[1], 16)
+
+    def test_sprite_packs_hold_every_frame(self) -> None:
+        import zipfile
+        import sprites
+
+        expected = {
+            f"{anim}/{i:03d}.webp"
+            for anim, n in (EXPECTED_FRAME_COUNTS | sprites.TRANSITION_FRAME_COUNTS).items()
+            for i in range(n)
+        }
+        for px in sprites.SIZE_PRESETS.values():
+            with zipfile.ZipFile(sprites.PACK_DIR / f"{px}.zip") as pack:
+                self.assertEqual(set(pack.namelist()), expected, f"{px}px pack is incomplete")
+                self.assertIsNone(pack.testzip())
+
+    def test_animation_speed_is_the_same_at_every_fps_option(self) -> None:
+        import brain
+        import sprites
+        import win_screen
+
+        self.assertEqual(sprites.FPS_OPTIONS, (24, 30, 60, 120, 144))
+        for fps in sprites.FPS_OPTIONS:
+            cat = brain.CatBrain(win_screen.get_screen_metrics(), 136, 136)
+            cat.on_drag_start(10, 10)  # "dragged" loops until released
+            seen = [cat.tick(1.0 / fps).frame_idx for _ in range(fps)]
+            count = EXPECTED_FRAME_COUNTS["dragged"]
+            self.assertLessEqual(abs(seen[-1] - sprites.MASTER_FPS % count), 1, f"{fps} fps plays at the wrong speed")
+            steps = {(b - a) % count for a, b in zip(seen, seen[1:])}
+            self.assertLessEqual(steps, {144 // fps, 144 // fps + 1}, f"{fps} fps repeats or skips frames")
+
+
+class TestWinScreenAndNoWindowEnumeration(unittest.TestCase):
+    """Verify screen/taskbar metrics and ensure zero external app window collision enumeration."""
+
+    def test_get_screen_metrics_valid(self) -> None:
+        import win_screen
+
+        metrics = win_screen.get_screen_metrics()
+        self.assertIsInstance(metrics, win_screen.ScreenMetrics)
+        self.assertGreater(metrics.screen_w, 0)
+        self.assertGreater(metrics.screen_h, 0)
+        self.assertGreater(metrics.work_right, metrics.work_left)
+        self.assertGreater(metrics.work_bottom, metrics.work_top)
+        self.assertGreater(metrics.taskbar_right, metrics.taskbar_left)
+        self.assertGreater(metrics.taskbar_bottom, metrics.taskbar_top)
+        self.assertIsInstance(metrics.taskbar_visible, bool)
+        self.assertIsInstance(metrics.taskbar_auto_hidden, bool)
+        self.assertEqual(len(metrics.live_tray_rect), 4)
+
+        live_rect = win_screen.get_live_taskbar_rect()
+        self.assertEqual(len(live_rect), 4)
+        self.assertIsInstance(win_screen.is_desktop_foreground(), bool)
+        self.assertIsInstance(win_screen.is_foreground_fullscreen(metrics.screen_w, metrics.screen_h), bool)
+
+    def test_no_external_window_enumeration_for_collision(self) -> None:
+        forbidden = ("EnumWindows", "EnumChildWindows", "EnumThreadWindows")
+        for fname in (
+            "sprites.py",
+            "brain.py",
+            "win_screen.py",
+            "win_window.py",
+            "win_tray.py",
+            "ui_menu.py",
+            "main.py",
+            "install_shortcuts.py",
+        ):
+            fpath = os.path.join(APP_DIR, fname)
+            with open(fpath, "r", encoding="utf-8") as fh:
+                src = fh.read()
+            for symbol in forbidden:
+                self.assertNotIn(
+                    symbol,
+                    src,
+                    f"{fname} contains {symbol}; external app window enumeration is forbidden",
+                )
+
+
+class TestCatBrainV2Contract(unittest.TestCase):
+    """Verify speeds, stationary mode, screen-geometry behaviors, hover/click, and bounds."""
+
+    def _make_metrics(self):
+        import win_screen
+
+        return win_screen.ScreenMetrics(
+            screen_w=1920,
+            screen_h=1080,
+            work_left=0,
+            work_top=0,
+            work_right=1920,
+            work_bottom=1032,
+            taskbar_left=0,
+            taskbar_top=1032,
+            taskbar_right=1920,
+            taskbar_bottom=1080,
+            taskbar_visible=True,
+            taskbar_auto_hidden=False,
+            live_tray_rect=(0, 1032, 1920, 1080),
+        )
+
+    def _make_autohide_metrics(self):
+        import win_screen
+
+        return win_screen.ScreenMetrics(
+            screen_w=1920,
+            screen_h=1080,
+            work_left=0,
+            work_top=0,
+            work_right=1920,
+            work_bottom=1080,
+            taskbar_left=0,
+            taskbar_top=1078,
+            taskbar_right=1920,
+            taskbar_bottom=1080,
+            taskbar_visible=False,
+            taskbar_auto_hidden=True,
+            live_tray_rect=(0, 1078, 1920, 1080),
+        )
+
+    def test_true_floor_y_autohide_and_visible_taskbar(self) -> None:
+        from brain import CatBrain
+        import sprites
+
+        ground_px = round(72 * sprites.FLOOR_Y_RATIO)
+
+        # Auto-hidden taskbar (work_bottom == 1080): initial paws must sit flush at 1080 (+-2px)
+        autohide_metrics = self._make_autohide_metrics()
+        cat_auto = CatBrain(autohide_metrics, sprite_w=72, sprite_h=72)
+        st_auto = cat_auto.tick(0.016)
+        paws_auto = st_auto.y + ground_px
+        self.assertLessEqual(
+            abs(paws_auto - 1080),
+            2,
+            f"Auto-hide floor paws at {paws_auto} (y={st_auto.y}, ground_px={ground_px}), expected flush at 1080",
+        )
+
+        # Stay on floor in taskbar_only mode on auto-hide screen
+        cat_auto.set_mode("taskbar_only")
+        for _ in range(120):
+            st_floor = cat_auto.tick(0.05)
+            self.assertLessEqual(abs((st_floor.y + ground_px) - 1080), 2)
+
+        # Visible taskbar (work_bottom == 1032): initial paws rest flush at 1032 (+-2px)
+        vis_metrics = self._make_metrics()
+        cat_vis = CatBrain(vis_metrics, sprite_w=72, sprite_h=72)
+        st_vis = cat_vis.tick(0.016)
+        paws_vis = st_vis.y + ground_px
+        self.assertLessEqual(
+            abs(paws_vis - 1032),
+            2,
+            f"Visible-taskbar floor paws at {paws_vis}, expected flush at 1032",
+        )
+
+    def test_walk_and_trot_speeds(self) -> None:
+        import brain as brain_mod
+        from brain import CatBrain
+
+        self.assertGreaterEqual(brain_mod.TASKBAR_WALK_SPEED, 105.0)
+        self.assertLessEqual(brain_mod.TASKBAR_WALK_SPEED, 130.0)
+        self.assertGreaterEqual(brain_mod.DESKTOP_WALK_SPEED, 115.0)
+        self.assertLessEqual(brain_mod.DESKTOP_WALK_SPEED, 145.0)
+        self.assertLessEqual(brain_mod.TROT_RUN_SPEED, 165.0)
+
+        metrics = self._make_metrics()
+        cat = CatBrain(metrics, sprite_w=104, sprite_h=104)
+        cat.set_mode("roam_all")
+
+        dt = 0.05
+        seg_phase = None
+        seg_start = None
+        seg_ticks = 0
+        prev_pos = None
+        segment_speeds: dict[str, list[float]] = {"taskbar_walk": [], "desktop_walk": [], "desktop_trot": []}
+        trot_distances: list[float] = []
+
+        for _ in range(1800):
+            st = cat.tick(dt)
+            phase = cat._auto_phase
+            if phase != seg_phase:
+                if seg_phase in segment_speeds and seg_ticks >= 4 and prev_pos is not None and seg_start is not None:
+                    dist = ((prev_pos[0] - seg_start[0]) ** 2 + (prev_pos[1] - seg_start[1]) ** 2) ** 0.5
+                    dur = (seg_ticks - 1) * dt
+                    if dist > 20.0 and dur > 0.0:
+                        segment_speeds[seg_phase].append(dist / dur)
+                        if seg_phase == "desktop_trot":
+                            trot_distances.append(dist)
+                seg_phase = phase
+                seg_start = (st.x, st.y)
+                seg_ticks = 1
+            else:
+                seg_ticks += 1
+            prev_pos = (st.x, st.y)
+
+        all_walks = segment_speeds["taskbar_walk"] + segment_speeds["desktop_walk"]
+        self.assertTrue(all_walks, "Never observed complete walk segment")
+        for spd in segment_speeds["taskbar_walk"]:
+            self.assertGreaterEqual(spd, 100.0)
+            self.assertLessEqual(spd, 130.0)
+        for spd in segment_speeds["desktop_walk"]:
+            self.assertGreaterEqual(spd, 110.0)
+            self.assertLessEqual(spd, 145.0)
+        self.assertTrue(segment_speeds["desktop_trot"], "Never observed complete trot_run segment")
+        for spd in segment_speeds["desktop_trot"]:
+            self.assertLessEqual(spd, 165.0, f"Trot segment speed too fast: {spd:.1f}")
+        for dist in trot_distances:
+            self.assertLessEqual(dist, 422.0, f"Trot segment distance exceeded 420px cap: {dist:.1f}")
+
+    def test_stationary_mode_zero_drift_and_interactions(self) -> None:
+        from brain import CatBrain, HOVER_INTERACTIONS, CLICK_INTERACTIONS
+
+        metrics = self._make_metrics()
+        cat = CatBrain(metrics, sprite_w=72, sprite_h=72)
+        cat.set_stationary(True)
+        self.assertTrue(cat.stationary)
+
+        base = cat.tick(0.033)
+        start_x, start_y = base.x, base.y
+        self.assertTrue(base.stationary)
+
+        observed_anims = set()
+        for _ in range(200):
+            st = cat.tick(0.1)
+            self.assertEqual((st.x, st.y), (start_x, start_y), "Cat drifted while stationary=True")
+            self.assertTrue(st.stationary)
+            observed_anims.add(st.anim)
+
+        allowed_stationary = {
+            "idle_sit",
+            "idle_look_around",
+            "groom",
+            "taskbar_rest",
+            "loaf_knead",
+            "sleep",
+            "sit_transition",
+        }
+        self.assertTrue(
+            observed_anims.issubset(allowed_stationary),
+            f"Unexpected non-stationary anims while stationary: {observed_anims - allowed_stationary}",
+        )
+        self.assertGreaterEqual(len(observed_anims), 2, "Stationary cat did not cycle subtle poses")
+
+        # Hover & click still work in place without x drift
+        chosen_hover = cat.on_hover_enter(start_x + 20, start_y + 20)
+        self.assertIn(chosen_hover, HOVER_INTERACTIONS)
+        st_h = cat.tick(0.033)
+        self.assertEqual(st_h.x, start_x)
+
+        chosen_click = cat.on_click(start_x + 20, start_y + 20)
+        self.assertIn(chosen_click, CLICK_INTERACTIONS)
+        for _ in range(90):
+            st_c = cat.tick(0.033)
+            self.assertEqual(st_c.x, start_x)
+        # After click (including click_happy_hop) finishes, y returns cleanly to start_y
+        self.assertEqual(st_c.y, start_y)
+
+        # Drag & release while stationary=True stays parked at released (x, y)
+        cat.on_drag_start(start_x + 20, start_y + 20)
+        cat.on_drag_move(640, 420)
+        dragged = cat.tick(0.033)
+        self.assertEqual(dragged.anim, "dragged")
+        parked_pos = (dragged.x, dragged.y)
+        cat.on_drag_end()
+        for _ in range(60):
+            after = cat.tick(0.05)
+            self.assertEqual((after.x, after.y), parked_pos, "Stationary cat fell/drifted after drag release")
+
+    def test_screen_geometry_states_reachable_and_600_ticks_in_bounds(self) -> None:
+        from brain import CatBrain
+        import sprites
+
+        metrics = self._make_metrics()
+        sprite_w, sprite_h = 72, 72
+        ground_px = round(sprite_h * sprites.FLOOR_Y_RATIO)
+        cat = CatBrain(metrics, sprite_w=sprite_w, sprite_h=sprite_h)
+        cat.set_mode("roam_all")
+
+        observed = set()
+        # Run 600 ticks strictly checking bounds, plus continue up to 3600 ticks to cover stochastic geometry states
+        for step in range(3600):
+            st = cat.tick(0.1)
+            self.assertIn(st.anim, sprites.ANIMATION_KEYS)
+            self.assertIn(st.facing, ("left", "right"))
+            self.assertGreaterEqual(st.x, 0)
+            self.assertLessEqual(st.x, metrics.screen_w - sprite_w)
+            self.assertGreaterEqual(st.y, 0)
+            self.assertLessEqual(st.y, metrics.screen_h - ground_px)
+            observed.add(st.anim)
+            if step == 599:
+                self.assertGreaterEqual(len(observed), 3)
+
+        for geom_state in ("edge_peek", "taskbar_rest", "corner_stretch", "edge_react", "idle_look_around"):
+            self.assertIn(
+                geom_state,
+                observed,
+                f"Screen-geometry state {geom_state} was never reached during roaming (observed: {sorted(observed)})",
+            )
+
+    def test_hover_click_cycles_and_summon(self) -> None:
+        from brain import CatBrain, HOVER_INTERACTIONS, CLICK_INTERACTIONS
+
+        metrics = self._make_metrics()
+        cat = CatBrain(metrics, sprite_w=72, sprite_h=72)
+
+        hover_seen = []
+        for i in range(8):
+            for _ in range(60):
+                cat.tick(0.033)
+            chosen = cat.on_hover_enter(400 + i * 5, 800)
+            self.assertIn(chosen, HOVER_INTERACTIONS)
+            if hover_seen:
+                self.assertNotEqual(chosen, hover_seen[-1])
+            hover_seen.append(chosen)
+        self.assertEqual(set(hover_seen[:4]), set(HOVER_INTERACTIONS))
+
+        click_seen = []
+        for i in range(8):
+            chosen = cat.on_click(400 + i * 5, 800)
+            self.assertIn(chosen, CLICK_INTERACTIONS)
+            if click_seen:
+                self.assertNotEqual(chosen, click_seen[-1])
+            click_seen.append(chosen)
+        self.assertEqual(set(click_seen[:4]), set(CLICK_INTERACTIONS))
+
+        cat.on_summon(target_x=500, target_y=500)
+        st = cat.tick(0.033)
+        self.assertGreaterEqual(st.x, 0)
+        self.assertLessEqual(st.x, metrics.screen_w - 72)
+
+    def test_zero_backwards_walking_under_hostile_hover(self) -> None:
+        from brain import CatBrain, _HORIZONTAL_LOCOMOTION_PHASES
+
+        metrics = self._make_metrics()
+        for mode in ("roam_all", "taskbar_only"):
+            cat = CatBrain(metrics, sprite_w=72, sprite_h=72)
+            cat.set_mode(mode)
+            prev_x = cat.tick(0.05).x
+            last_hover: tuple[int, int] | None = None
+
+            for step in range(1500):
+                if step % 15 == 0:
+                    behind_x = max(0, int(cat.x) - 120) if cat.facing == "right" else min(metrics.screen_w - 1, int(cat.x) + 192)
+                    behind_y = int(cat.y) + 36
+                    cat.on_hover_move(behind_x, behind_y)
+                    last_hover = (behind_x, behind_y)
+                mx, my = last_hover if last_hover is not None else (None, None)
+                st = cat.tick(0.05)
+                dx = st.x - prev_x
+                in_locomotion = (
+                    st.anim in ("walk", "trot_run")
+                    or cat._auto_phase in _HORIZONTAL_LOCOMOTION_PHASES
+                )
+                if in_locomotion:
+                    if dx > 0.5:
+                        self.assertEqual(
+                            st.facing,
+                            "right",
+                            f"Moonwalk in {mode} tick {step}: dx={dx}, facing={st.facing}, anim={st.anim}, phase={cat._auto_phase}",
+                        )
+                    elif dx < -0.5:
+                        self.assertEqual(
+                            st.facing,
+                            "left",
+                            f"Moonwalk in {mode} tick {step}: dx={dx}, facing={st.facing}, anim={st.anim}, phase={cat._auto_phase}",
+                        )
+                prev_x = st.x
+
+    def test_v5_new_behaviors_reachable_and_in_bounds(self) -> None:
+        from brain import CatBrain
+        import sprites
+
+        metrics = self._make_metrics()
+        sprite_w, sprite_h = 72, 72
+        ground_px = round(sprite_h * sprites.FLOOR_Y_RATIO)
+        max_x = metrics.screen_w - sprite_w
+
+        cat = CatBrain(metrics, sprite_w=sprite_w, sprite_h=sprite_h)
+        cat.set_mode("roam_all")
+
+        observed = set()
+        scratch_edge_positions: list[tuple[int, str]] = []
+        for _ in range(4500):
+            st = cat.tick(0.1)
+            self.assertGreaterEqual(st.x, 0)
+            self.assertLessEqual(st.x, max_x)
+            self.assertGreaterEqual(st.y, 0)
+            self.assertLessEqual(st.y, metrics.screen_h - ground_px)
+            observed.add(st.anim)
+            if st.anim == "scratch_edge":
+                scratch_edge_positions.append((st.x, st.facing))
+
+        for new_anim in ("scratch_edge", "play_yarn", "chase_butterfly", "loaf_knead"):
+            self.assertIn(
+                new_anim,
+                observed,
+                f"v5 animation {new_anim} was never triggered during roaming (observed: {sorted(observed)})",
+            )
+
+        # When scratching the edge, cat must sit at x=0 facing left or x=max_x facing right
+        self.assertTrue(scratch_edge_positions)
+        for sx, sfacing in scratch_edge_positions:
+            if sx <= 2:
+                self.assertEqual(sfacing, "left")
+            else:
+                self.assertGreaterEqual(sx, max_x - 2)
+                self.assertEqual(sfacing, "right")
+
+
+class TestWin32WindowTrayAndAppContract(unittest.TestCase):
+    """Verify Win32 non-activating styles, Z-order modes, tray icon lifecycle, and no .lift() calls."""
+
+    def test_main_contains_no_lift_or_unconditional_topmost(self) -> None:
+        main_path = os.path.join(APP_DIR, "main.py")
+        with open(main_path, "r", encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIsNone(
+            re.search(r"\.lift\s*\(", src),
+            "main.py must NOT contain any .lift() calls",
+        )
+        self.assertNotIn(
+            'wm_attributes("-topmost", True)',
+            src,
+            "main.py must NOT set -topmost True via Tkinter",
+        )
+
+    def test_system_tray_icon_starts_and_stops_cleanly(self) -> None:
+        import sprites
+        from win_tray import SystemTrayIcon, TrayState
+
+        ico_path = str(sprites.TRAY_ICON_PATH)
+        actions = []
+        tray_auto = SystemTrayIcon(
+            icon_path=ico_path,
+            tooltip="GatoMatz Test",
+            on_action=lambda name, val: actions.append((name, val)),
+            get_state=lambda: TrayState(
+                summoned=False,
+                stationary=False,
+                mode="roam_all",
+                size_name="large",
+                auto_size=True,
+            ),
+        )
+        started = tray_auto.start()
+        self.assertTrue(started, "SystemTrayIcon.start() returned False with auto_size=True")
+        time.sleep(0.15)
+        tray_auto.stop()
+
+        tray_manual = SystemTrayIcon(
+            icon_path=ico_path,
+            tooltip="GatoMatz Test Manual",
+            on_action=lambda name, val: actions.append((name, val)),
+            get_state=lambda: TrayState(
+                summoned=True,
+                stationary=True,
+                mode="taskbar_only",
+                size_name="small",
+                auto_size=False,
+            ),
+        )
+        self.assertTrue(tray_manual.start(), "SystemTrayIcon.start() returned False with auto_size=False")
+        time.sleep(0.15)
+        tray_manual.stop()
+
+    def test_gatomatz_app_window_styles_zorder_and_tray_shutdown(self) -> None:
+        from unittest.mock import patch
+        from main import GatoMatzApp
+
+        app = GatoMatzApp(size_name="medium", enable_tray=True, persist_settings=False)
+        try:
+            app.root.update_idletasks()
+            app.root.update()
+
+            # Verify 32-bit RGBA layered window contract and mode labels
+            self.assertEqual(app.pad_bottom, 4)
+            self.assertEqual(len(app.vfx_photos), len(EXPECTED_VFX))
+            self.assertTrue(app.window_ctrl.is_layered(), "Window must use WS_EX_LAYERED for UpdateLayeredWindow")
+            self.assertIsNotNone(app._last_composite_img)
+            self.assertEqual(app._last_composite_img.mode, "RGBA")
+            self.assertEqual(app._last_composite_img.size, (app.canvas_w, app.canvas_h))
+            with open(os.path.join(APP_DIR, "win_tray.py"), "r", encoding="utf-8") as fh:
+                tray_src = fh.read()
+            self.assertIn("Tela toda (Área de Trabalho)", tray_src)
+            self.assertIn("Só no chão da tela", tray_src)
+            self.assertIn("Automático (Grande no Desktop)", tray_src)
+
+            exstyle = app.window_ctrl.get_exstyle()
+            self.assertTrue(
+                bool(exstyle & WS_EX_NOACTIVATE),
+                f"WS_EX_NOACTIVATE missing in exstyle=0x{exstyle:08x}",
+            )
+            self.assertTrue(
+                bool(exstyle & WS_EX_TOOLWINDOW),
+                f"WS_EX_TOOLWINDOW missing in exstyle=0x{exstyle:08x}",
+            )
+            self.assertFalse(
+                bool(exstyle & WS_EX_APPWINDOW),
+                f"WS_EX_APPWINDOW should be cleared in exstyle=0x{exstyle:08x}",
+            )
+            self.assertTrue(app.window_ctrl.has_no_activate())
+            self.assertEqual(
+                app.window_ctrl.get_display_affinity(),
+                0,
+                "Display affinity must be WDA_NONE (0) so screen capture is allowed",
+            )
+
+            # Summoned=True => WS_EX_TOPMOST must be True
+            z_summoned = app.window_ctrl.sync_z_order(summoned=True)
+            self.assertEqual(z_summoned, "summoned_topmost")
+            self.assertTrue(
+                app.window_ctrl.is_topmost(),
+                "WS_EX_TOPMOST should be True when summoned=True",
+            )
+
+            # desktop_bottom mode (even at bottom edge with visible taskbar) => WS_EX_TOPMOST must be False
+            with patch("win_window.is_desktop_foreground", return_value=False):
+                z_bottom = app.window_ctrl.sync_z_order(summoned=False)
+            self.assertEqual(z_bottom, "desktop_bottom")
+            self.assertFalse(
+                app.window_ctrl.is_topmost(),
+                "WS_EX_TOPMOST must be False in desktop_bottom even at bottom edge",
+            )
+
+            # desktop_top mode (even at bottom edge with visible taskbar) => WS_EX_TOPMOST must be False
+            with patch("win_window.is_desktop_foreground", return_value=True):
+                z_top = app.window_ctrl.sync_z_order(summoned=False)
+            self.assertEqual(z_top, "desktop_top")
+            self.assertFalse(
+                app.window_ctrl.is_topmost(),
+                "WS_EX_TOPMOST must be False in desktop_top even at bottom edge",
+            )
+        finally:
+            app.close()
+
+
+class TestV4SnugBubbleAutoSizeDarkMenuShortcuts(unittest.TestCase):
+    """Verify v4 snug bubbles & VFX, context auto-size, dark popup menu, and Windows shortcuts."""
+
+    def test_snug_speech_bubble_and_close_vfx(self) -> None:
+        from brain import _INTERACTION_SPECS, CatBrain
+        from main import GatoMatzApp
+        import win_screen
+
+        # 1. Verify brain.py interaction specs, zzz, summon, and edge_react spawn close to head with gentle velocity
+        for name, (_bubble, _dur, specs) in _INTERACTION_SPECS.items():
+            for kind, _rx, ry, vx, vy, _max_life, _text in specs:
+                self.assertGreaterEqual(
+                    ry, 0.20, f"{name} particle {kind} ry={ry} spawns too high above head"
+                )
+                self.assertLessEqual(
+                    abs(vy), 14.0, f"{name} particle {kind} vy={vy} flies too fast vertically"
+                )
+                self.assertLessEqual(
+                    abs(vx), 10.0, f"{name} particle {kind} vx={vx} drifts too fast horizontally"
+                )
+
+        metrics = win_screen.ScreenMetrics(
+            screen_w=1920,
+            screen_h=1080,
+            work_left=0,
+            work_top=0,
+            work_right=1920,
+            work_bottom=1032,
+            taskbar_left=0,
+            taskbar_top=1032,
+            taskbar_right=1920,
+            taskbar_bottom=1080,
+            taskbar_visible=True,
+            taskbar_auto_hidden=False,
+            live_tray_rect=(0, 1032, 1920, 1080),
+        )
+        sprite_h = 72
+        brain = CatBrain(metrics, sprite_w=72, sprite_h=sprite_h)
+        brain._spawn_zzz()
+        brain.on_summon(target_x=500, target_y=500)
+        brain._enter_edge_react_pose()
+        self.assertTrue(brain.particles)
+        for p in brain.particles:
+            ry = p.y / sprite_h
+            self.assertGreaterEqual(ry, 0.20, f"Particle {p.kind} ry={ry:.2f} too high")
+            self.assertLessEqual(abs(p.vy), 14.0, f"Particle {p.kind} vy={p.vy:.2f} too fast")
+
+        # 2. Verify live rendered compact RGBA bubble bottom sits snugly above the cat's actual head top in hover_stretch
+        app_hover = GatoMatzApp(size_name="medium", demo_state="hover_stretch", enable_tray=False)
+        try:
+            app_hover.root.update_idletasks()
+            app_hover.root.update()
+            state_h = app_hover.brain.tick(0.016)
+            state_h.anim = "hover_stretch"
+            state_h.facing = "right"
+            state_h.frame_idx = 0
+            state_h.bubble_text = "aaaah~"
+            app_hover._render_state(state_h)
+
+            bubble_img = app_hover._get_bubble_image("aaaah~")
+            self.assertEqual(bubble_img.mode, "RGBA")
+            self.assertLessEqual(bubble_img.height, 40, f"Bubble too tall ({bubble_img.height}px)")
+            head_top_y = app_hover._get_head_top_y("hover_stretch", "right", 0)
+            cat_head_canvas_y = app_hover.cat_offset_y + head_top_y
+            # Render places bubble at by = max(2, cat_head_canvas_y - bubble_img.height - 4)
+            by = max(2, cat_head_canvas_y - bubble_img.height - 4)
+            bubble_bottom = by + bubble_img.height
+            gap_hover = cat_head_canvas_y - bubble_bottom
+            self.assertGreaterEqual(gap_hover, 0, f"Bubble overlaps cat head (gap={gap_hover}px)")
+            self.assertLessEqual(gap_hover, 18, f"hover_stretch bubble gap={gap_hover}px is not snug (<= 18px)")
+            self.assertIsNotNone(app_hover._last_composite_img)
+            band = app_hover._last_composite_img.crop((0, by, app_hover.canvas_w, bubble_bottom)).getchannel("A")
+            self.assertIsNotNone(band.getbbox(), "Expected rendered RGBA pixels for speech bubble")
+        finally:
+            app_hover.close()
+
+        # 3. Verify idle_sit bubble snugness as well
+        app_idle = GatoMatzApp(size_name="medium", demo_state="idle_sit", enable_tray=False)
+        try:
+            app_idle.root.update_idletasks()
+            app_idle.root.update()
+            state_i = app_idle.brain.tick(0.016)
+            state_i.anim = "idle_sit"
+            state_i.facing = "right"
+            state_i.frame_idx = 0
+            state_i.bubble_text = "Miau!"
+            app_idle._render_state(state_i)
+
+            bubble_img = app_idle._get_bubble_image("Miau!")
+            head_top_y = app_idle._get_head_top_y("idle_sit", "right", 0)
+            cat_head_canvas_y = app_idle.cat_offset_y + head_top_y
+            by = max(2, cat_head_canvas_y - bubble_img.height - 4)
+            gap_idle = cat_head_canvas_y - (by + bubble_img.height)
+            self.assertGreaterEqual(gap_idle, 0, f"Bubble overlaps cat head (gap={gap_idle}px)")
+            self.assertLessEqual(gap_idle, 18, f"idle_sit bubble gap={gap_idle}px is not snug (<= 18px)")
+            self.assertIsNotNone(app_idle._last_composite_key)
+            self.assertIsNotNone(app_idle._last_composite_key[2])
+        finally:
+            app_idle.close()
+
+    def test_every_tick_lets_mouse_input_through(self) -> None:
+        # Without the pump, Tk's own timer messages outrank hardware input and the cat cannot be clicked or dragged.
+        # Posted messages skip that queue, so only a real mouse reproduces it; here we check the pump itself.
+        from unittest.mock import patch
+        from main import GatoMatzApp
+
+        app = GatoMatzApp(size_name="medium", enable_tray=False)
+        try:
+            with patch.object(app.root, "update", wraps=app.root.update) as pump:
+                app._tick()
+            pump.assert_called_once()
+        finally:
+            app.close()
+
+    def test_reaction_icons_follow_the_head_and_fade(self) -> None:
+        from brain import CatBrain
+        from main import _particle_fade
+        from win_screen import get_screen_metrics
+
+        brain = CatBrain(get_screen_metrics(), sprite_w=100, sprite_h=100)
+        spawned = {}
+        for facing in ("right", "left"):
+            brain.facing = facing
+            brain.particles.clear()
+            brain._spawn_zzz()
+            spawned[facing] = brain.particles[0]
+        self.assertAlmostEqual(spawned["right"].x, 100 - spawned["left"].x)
+        self.assertGreater(spawned["right"].x, 50, "zzz must rise from the head, not the tail")
+        self.assertEqual(spawned["right"].vx, -spawned["left"].vx)
+
+        brain.x = brain.metrics.screen_w - 100.0
+        brain.facing = "right"
+        brain.particles.clear()
+        brain._spawn_interaction_vfx("click_happy_hop")
+        for p in brain.particles:
+            self.assertLessEqual(brain.x + p.x + 12, brain.metrics.screen_w, "icon cut by the screen border")
+        brain._set_anim("walk")
+        for p in brain.particles:
+            self.assertLessEqual(p.life, 0.30, "icons must leave with the pose that emitted them")
+
+        icon = spawned["right"]
+        self.assertEqual(_particle_fade(icon), 0.0)
+        icon.life = icon.max_life / 2
+        self.assertEqual(_particle_fade(icon), 1.0)
+        icon.life = 0.01
+        self.assertLess(_particle_fade(icon), 0.1)
+
+    def test_context_auto_size_switching_and_manual_override(self) -> None:
+        from unittest.mock import patch
+        from main import GatoMatzApp
+
+        app = GatoMatzApp(enable_tray=False)
+        try:
+            app.root.update_idletasks()
+            self.assertTrue(app.auto_size)
+            self.assertFalse(app.summoned)
+            self.assertEqual(app.size_name, "large")
+            self.assertEqual((app.sprite_w, app.sprite_h), (196, 196))
+
+            # Summoned over non-desktop foreground => switches to "medium" (104x104)
+            with patch("main.is_desktop_foreground", return_value=False):
+                app.set_summoned(True)
+                self.assertTrue(app.summoned)
+                self.assertEqual(app.size_name, "medium")
+                self.assertEqual((app.sprite_w, app.sprite_h), (150, 150))
+
+            # Return to desktop (summoned=False) => switches back to "large" (136x136)
+            app.set_summoned(False)
+            self.assertFalse(app.summoned)
+            self.assertEqual(app.size_name, "large")
+            self.assertEqual((app.sprite_w, app.sprite_h), (196, 196))
+
+            # Manual selection locks size and disables auto_size
+            app._set_size("small")
+            self.assertFalse(app.auto_size)
+            self.assertEqual(app.size_name, "small")
+            self.assertEqual((app.sprite_w, app.sprite_h), (110, 110))
+
+            with patch("main.is_desktop_foreground", return_value=False):
+                app.set_summoned(True)
+                self.assertEqual(app.size_name, "small")
+                self.assertEqual((app.sprite_w, app.sprite_h), (110, 110))
+                app.set_summoned(False)
+                self.assertEqual(app.size_name, "small")
+                self.assertEqual((app.sprite_w, app.sprite_h), (110, 110))
+
+            # Re-enabling auto restores context-aware sizing
+            app._set_size("auto")
+            self.assertTrue(app.auto_size)
+            self.assertEqual(app.size_name, "large")
+            self.assertEqual((app.sprite_w, app.sprite_h), (196, 196))
+        finally:
+            app.close()
+
+    def test_dark_context_menu_theme_bounds_callbacks_and_hide(self) -> None:
+        import ui_menu
+        from ui_menu import DarkContextMenu, MenuState
+
+        self.assertEqual(ui_menu.CARD_BG, "#18181f")
+
+        root = tk.Tk()
+        root.withdraw()
+        dispatched: list[tuple[str, object]] = []
+        closed_events: list[bool] = []
+        state = MenuState(
+            summoned=False,
+            stationary=False,
+            mode="roam_all",
+            size_name="large",
+            auto_size=True,
+            effective_size_name="large",
+        )
+
+        menu = DarkContextMenu(
+            root,
+            on_action=lambda action, payload: dispatched.append((action, payload)),
+            get_state=lambda: state,
+            on_close=lambda: closed_events.append(True),
+        )
+        try:
+            menu.show(1890, 1070, 1920, 1080)
+            self.assertTrue(menu.is_open())
+            root.update_idletasks()
+            root.update()
+
+            win = menu._win
+            self.assertIsNotNone(win)
+            x = win.winfo_x()
+            y = win.winfo_y()
+            w = win.winfo_width()
+            h = win.winfo_height()
+            self.assertGreaterEqual(x, 0)
+            self.assertGreaterEqual(y, 0)
+            self.assertLessEqual(x + w, 1920)
+            self.assertLessEqual(y + h, 1080)
+
+            # Trigger a callback via canvas click on the stationary toggle region
+            target = next(r for r in menu._regions if r.action == "toggle_stationary")
+            cx = (target.x1 + target.x2) // 2
+            cy = (target.y1 + target.y2) // 2
+
+            class _FakeEvent:
+                def __init__(self, ex: int, ey: int) -> None:
+                    self.x = ex
+                    self.y = ey
+
+            menu._handle_click(_FakeEvent(cx, cy))
+            self.assertEqual(dispatched, [("toggle_stationary", None)])
+            self.assertFalse(menu.is_open())
+            self.assertEqual(len(closed_events), 1)
+
+            # Show again and verify hide() cleans up cleanly
+            menu.show(200, 200, 1920, 1080)
+            self.assertTrue(menu.is_open())
+            menu.hide()
+            self.assertFalse(menu.is_open())
+            self.assertEqual(len(closed_events), 2)
+        finally:
+            menu.hide()
+            root.destroy()
+
+    def test_startup_shortcut_turns_on_and_off(self) -> None:
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+
+        import install_shortcuts
+
+        self.assertTrue(install_shortcuts.desktop_dir().is_dir())
+        with tempfile.TemporaryDirectory(suffix="João's d’água") as tmp, patch("install_shortcuts.startup_dir", return_value=Path(tmp)):
+            self.assertFalse(install_shortcuts.is_startup_enabled())
+            install_shortcuts.set_startup_enabled(True)
+            self.assertTrue(install_shortcuts.is_startup_enabled())
+            lnk = (Path(tmp) / install_shortcuts.SHORTCUT_NAME).read_bytes()
+            target = install_shortcuts._launch_target()[0].name
+            self.assertIn(target.encode("utf-16-le"), lnk)
+            install_shortcuts.set_startup_enabled(False)
+            self.assertFalse(install_shortcuts.is_startup_enabled())
+
+    def test_second_launch_calls_the_first_cat(self) -> None:
+        import subprocess
+
+        from sprites import TRAY_ICON_PATH
+        import win_tray
+
+        if win_tray._user32.FindWindowW(None, win_tray.TRAY_WINDOW_TITLE):
+            self.skipTest("a real cat is running")
+        actions = []
+        tray = win_tray.SystemTrayIcon(str(TRAY_ICON_PATH), "GatoMatz Test", lambda *a: actions.append(a), win_tray.TrayState)
+        win_tray._kernel32.CreateMutexW(None, False, "GatoMatz")
+        self.assertTrue(tray.start())
+        try:
+            code = f"import sys; sys.path.insert(0, {APP_DIR!r}); import win_tray; sys.exit(win_tray.claim_single_instance())"
+            self.assertEqual(subprocess.run([sys.executable, "-c", code]).returncode, 0)
+            time.sleep(0.2)
+            self.assertEqual(actions, [("summon", True)])
+        finally:
+            tray.stop()
+
+
+class TestV5EmojiModeAndMenuToggles(unittest.TestCase):
+    """Verify v5 emoji-only mode, demo bubbles, and dark menu / tray toggle contracts."""
+
+    def test_emoji_only_mode_hides_bubbles_keeps_vfx_and_toggles(self) -> None:
+        from main import DEMO_BUBBLES, GatoMatzApp
+
+        for new_anim in ("scratch_edge", "play_yarn", "chase_butterfly", "loaf_knead"):
+            self.assertIn(new_anim, DEMO_BUBBLES, f"DEMO_BUBBLES missing {new_anim}")
+
+        app = GatoMatzApp(
+            size_name="medium",
+            show_bubbles=False,
+            demo_state="click_happy_hop",
+            enable_tray=False,
+        )
+        try:
+            app.root.update_idletasks()
+            app.root.update()
+
+            self.assertFalse(app.show_bubbles)
+            self.assertIsNotNone(app._last_composite_key)
+            self.assertIsNone(app._last_composite_key[2])
+            self.assertTrue(app._last_composite_key[1], "Expected VFX particles even with bubbles hidden")
+
+            app.set_show_bubbles(True)
+            app.root.update_idletasks()
+            self.assertTrue(app.show_bubbles)
+            self.assertIsNotNone(app._last_composite_key[2])
+            self.assertTrue(app._last_composite_key[1])
+
+            app.set_show_bubbles(False)
+            app.root.update_idletasks()
+            self.assertFalse(app.show_bubbles)
+            self.assertIsNone(app._last_composite_key[2])
+            self.assertTrue(app._last_composite_key[1])
+        finally:
+            app.close()
+
+    def test_menu_and_tray_state_include_v5_toggles_and_clamping(self) -> None:
+        from ui_menu import DarkContextMenu, MenuState
+        from win_tray import TrayState
+
+        ms = MenuState()
+        self.assertTrue(hasattr(ms, "show_bubbles"))
+        self.assertTrue(hasattr(ms, "startup_enabled"))
+        self.assertIsInstance(ms.show_bubbles, bool)
+        self.assertIsInstance(ms.startup_enabled, bool)
+
+        ts = TrayState()
+        self.assertTrue(hasattr(ts, "show_bubbles"))
+        self.assertTrue(hasattr(ts, "startup_enabled"))
+        self.assertIsInstance(ts.show_bubbles, bool)
+        self.assertIsInstance(ts.startup_enabled, bool)
+
+        root = tk.Tk()
+        root.withdraw()
+        dispatched: list[tuple[str, object]] = []
+        state = MenuState(
+            summoned=False,
+            stationary=False,
+            mode="roam_all",
+            size_name="large",
+            auto_size=True,
+            effective_size_name="large",
+            show_bubbles=False,
+            startup_enabled=True,
+        )
+        menu = DarkContextMenu(
+            root,
+            on_action=lambda action, payload: dispatched.append((action, payload)),
+            get_state=lambda: state,
+        )
+        try:
+            menu.show(1890, 1070, 1920, 1080)
+            root.update_idletasks()
+            root.update()
+
+            win = menu._win
+            self.assertIsNotNone(win)
+            x, y, w, h = win.winfo_x(), win.winfo_y(), win.winfo_width(), win.winfo_height()
+            self.assertGreaterEqual(x, 0)
+            self.assertGreaterEqual(y, 0)
+            self.assertLessEqual(x + w, 1920)
+            self.assertLessEqual(y + h, 1080)
+
+            actions_present = {r.action for r in menu._regions}
+            self.assertIn("toggle_bubbles", actions_present)
+            self.assertIn("toggle_startup", actions_present)
+
+            class _FakeEvent:
+                def __init__(self, ex: int, ey: int) -> None:
+                    self.x = ex
+                    self.y = ey
+
+            for expected_action in ("toggle_bubbles", "toggle_startup"):
+                menu.show(200, 200, 1920, 1080)
+                root.update_idletasks()
+                target = next(r for r in menu._regions if r.action == expected_action)
+                menu._handle_click(_FakeEvent((target.x1 + target.x2) // 2, (target.y1 + target.y2) // 2))
+
+            self.assertEqual(
+                dispatched,
+                [("toggle_bubbles", None), ("toggle_startup", None)],
+            )
+        finally:
+            menu.hide()
+            root.destroy()
+
+    def test_dark_menu_offers_all_fps_options_and_emits_set_fps(self) -> None:
+        from sprites import FPS_OPTIONS
+        from ui_menu import DarkContextMenu, MenuState
+
+        class _FakeEvent:
+            def __init__(self, ex: int, ey: int) -> None:
+                self.x = ex
+                self.y = ey
+
+        root = tk.Tk()
+        root.withdraw()
+        dispatched: list[tuple[str, object]] = []
+        menu = DarkContextMenu(
+            root,
+            on_action=lambda action, payload: dispatched.append((action, payload)),
+            get_state=lambda: MenuState(fps=120),
+        )
+        try:
+            for fps in FPS_OPTIONS:
+                menu.show(200, 200, 1920, 1080)
+                segments = [r for r in menu._regions if r.action == "set_fps"]
+                self.assertEqual([r.payload for r in segments], list(FPS_OPTIONS))
+                self.assertEqual([r.payload for r in segments if r.active], [120])
+                # Quit row plus bottom pad must end exactly at the computed height.
+                self.assertEqual(menu._regions[-1].y2 + 10, menu._height)
+
+                target = next(r for r in segments if r.payload == fps)
+                menu._handle_click(_FakeEvent((target.x1 + target.x2) // 2, (target.y1 + target.y2) // 2))
+                self.assertFalse(menu.is_open())
+
+            self.assertEqual(dispatched, [("set_fps", fps) for fps in FPS_OPTIONS])
+        finally:
+            menu.hide()
+            root.destroy()
+
+
+class TestFloorOnlyGravityAndCaptureFixes(unittest.TestCase):
+    """Regression tests for strict taskbar_only floor gravity and capture affinity."""
+
+    def _make_metrics(self):
+        from win_screen import ScreenMetrics
+
+        return ScreenMetrics(
+            screen_w=1920,
+            screen_h=1080,
+            work_left=0,
+            work_top=0,
+            work_right=1920,
+            work_bottom=1080,
+            taskbar_left=0,
+            taskbar_top=1036,
+            taskbar_right=1920,
+            taskbar_bottom=1080,
+            taskbar_visible=False,
+            taskbar_auto_hidden=True,
+            live_tray_rect=(0, 0, 0, 0),
+        )
+
+    def test_taskbar_only_drag_release_falls_even_when_hovered(self) -> None:
+        from brain import CatBrain
+
+        metrics = self._make_metrics()
+        cat = CatBrain(metrics, sprite_w=72, sprite_h=72)
+        cat.set_mode("taskbar_only")
+        ledge = int(round(cat._ledge_y()))
+
+        cat.on_drag_start(400, ledge + 36)
+        cat.on_drag_move(400, 200)
+        dragged = cat.tick(0.033)
+        drop_x = dragged.x
+        self.assertLess(dragged.y, ledge - 100)
+
+        cat.on_drag_end()
+        # Immediately spam hover enter/move while falling — must NOT cancel gravity!
+        cat.on_hover_enter(drop_x + 120, dragged.y + 20)
+        for _ in range(45):
+            cat.on_hover_move(drop_x + 120, dragged.y + 20)
+            st = cat.tick(0.033)
+            self.assertEqual(st.x, drop_x, "Gravity fall drifted horizontally!")
+
+        final = cat.tick(0.033)
+        self.assertAlmostEqual(final.y, ledge, delta=2)
+
+    def test_taskbar_only_unstationary_in_midair_falls_straight_to_floor(self) -> None:
+        from brain import CatBrain
+
+        metrics = self._make_metrics()
+        cat = CatBrain(metrics, sprite_w=72, sprite_h=72)
+        cat.set_mode("taskbar_only")
+        cat.set_stationary(True)
+        ledge = cat._ledge_y()
+
+        cat.on_drag_start(500, int(ledge) + 36)
+        cat.on_drag_move(500, 220)
+        parked = cat.tick(0.033)
+        parked_x = parked.x
+        cat.on_drag_end()
+        cat.on_hover_enter(parked_x + 30, parked.y + 20)
+        self.assertLess(cat.y, ledge - 100)
+
+        cat.set_stationary(False)
+        for _ in range(45):
+            st = cat.tick(0.033)
+            self.assertEqual(st.x, parked_x, "Un-stationary midair drop moved horizontally!")
+        self.assertAlmostEqual(cat.y, ledge, delta=2.0)
+
+        # Across 600 subsequent ticks in taskbar_only, cat must NEVER roam onto desktop
+        for _ in range(600):
+            st = cat.tick(0.1)
+            if st.anim != "click_happy_hop":
+                self.assertLessEqual(
+                    abs(cat.y - ledge),
+                    1.0,
+                    f"Cat left floor in taskbar_only mode (phase={cat._auto_phase}, y={cat.y}, ledge={ledge})",
+                )
+            self.assertFalse(cat._auto_phase.startswith("desktop_"))
+            self.assertNotEqual(cat._auto_phase, "jump_to_desktop")
+
+    def test_taskbar_only_switch_from_desktop_with_active_hover_drops_to_floor(self) -> None:
+        from brain import CatBrain
+
+        metrics = self._make_metrics()
+        cat = CatBrain(metrics, sprite_w=72, sprite_h=72)
+        cat.set_mode("roam_all")
+        ledge = cat._ledge_y()
+
+        cat.x = 600.0
+        cat.y = 300.0
+        cat._start_linear_move("desktop_walk", "walk", 900.0, 300.0, 110.0)
+        cat.on_hover_enter(630, 330)
+        self.assertEqual(cat._override_kind, "hover")
+
+        cat.set_mode("taskbar_only")
+        for _ in range(45):
+            st = cat.tick(0.033)
+            self.assertEqual(st.x, 600, "Mode-switch drop moved horizontally!")
+        self.assertAlmostEqual(cat.y, ledge, delta=2.0)
+
+        for _ in range(300):
+            st = cat.tick(0.1)
+            if st.anim != "click_happy_hop":
+                self.assertLessEqual(abs(cat.y - ledge), 1.0)
+
+    def test_translucent_taskbar_icon_zone_hop_and_return(self) -> None:
+        from brain import CatBrain
+        import sprites
+        from win_screen import ScreenMetrics
+
+        metrics = ScreenMetrics(
+            screen_w=1920,
+            screen_h=1080,
+            work_left=0,
+            work_top=0,
+            work_right=1920,
+            work_bottom=1080,
+            taskbar_left=0,
+            taskbar_top=1036,
+            taskbar_right=1920,
+            taskbar_bottom=1080,
+            taskbar_visible=False,
+            taskbar_auto_hidden=True,
+            live_tray_rect=(0, 1078, 1920, 1080),
+        )
+        sprite_size = 104
+        ground_px = round(sprite_size * sprites.FLOOR_Y_RATIO)
+        cat = CatBrain(metrics, sprite_w=sprite_size, sprite_h=sprite_size)
+        cat.set_mode("taskbar_only")
+
+        zones = ((760, 1032, 1160, 1080), (1680, 1032, 1920, 1080))
+        cat.update_taskbar_zones(True, 1032, zones)
+
+        # 1. Empty translucent taskbar margin (x=200): stays on base floor (paws at 1080)
+        cat.x = 200.0
+        cat.y = float(1080 - ground_px)
+        cat.set_stationary(True)
+        st = cat.tick(0.05)
+        self.assertAlmostEqual(st.y + ground_px, 1080, delta=2.0)
+
+        # 2. Stationary over center icon strip (x=880): hops up onto taskbar_top (1032)
+        cat.x = 880.0
+        for _ in range(30):
+            st = cat.tick(0.04)
+        self.assertAlmostEqual(st.y + ground_px, 1032, delta=2.0)
+
+        # 3. Stationary over right-corner tray cluster (x=1760): hops/stays at 1032
+        cat.x = 1760.0
+        cat.y = float(1080 - ground_px)
+        for _ in range(30):
+            st = cat.tick(0.04)
+        self.assertAlmostEqual(st.y + ground_px, 1032, delta=2.0)
+
+        # 4. Walking out of center icon zone to empty translucent margin (x=200) drops smoothly back to floor (1080)
+        cat.set_stationary(False)
+        cat.x = 820.0
+        cat.y = float(1032 - ground_px)
+        cat._on_icon_perch = True
+        cat._start_linear_move("taskbar_walk", "walk", 200.0, float(1032 - ground_px), 118.0)
+        for _ in range(125):
+            st = cat.tick(0.05)
+        self.assertLess(cat.x, 700.0)
+        self.assertAlmostEqual(cat.y + ground_px, 1080, delta=2.0)
+
+        # 5. Perched on center zone -> taskbar hides -> returns smoothly to base floor (1080)
+        cat.set_stationary(True)
+        cat.x = 880.0
+        for _ in range(30):
+            cat.tick(0.04)
+        self.assertAlmostEqual(cat.y + ground_px, 1032, delta=2.0)
+        cat.update_taskbar_zones(False, 1080, ())
+        for _ in range(30):
+            st = cat.tick(0.04)
+        self.assertAlmostEqual(st.y + ground_px, 1080, delta=2.0)
+
+        # 6. Perched on a taller mini-player zone, then moved over the lower tray: steps down, no floating
+        cat.update_taskbar_zones(True, 1032, ((1468, 1010, 1624, 1080), (1634, 1032, 1920, 1080)))
+        cat.x = 1500.0
+        for _ in range(30):
+            cat.tick(0.04)
+        self.assertAlmostEqual(cat.y + ground_px, 1010, delta=2.0)
+        cat.x = 1760.0
+        for _ in range(30):
+            st = cat.tick(0.04)
+        self.assertAlmostEqual(st.y + ground_px, 1032, delta=2.0)
+
+    def test_cat_beside_mini_player_stays_on_floor_and_walks_up_in_a_leap(self) -> None:
+        from brain import CatBrain
+        import sprites
+        from win_screen import ScreenMetrics
+
+        metrics = ScreenMetrics(1920, 1080, 0, 0, 1920, 1080, 0, 1032, 1920, 1080, True, True)
+        size = 136
+        ground_px = round(size * sprites.FLOOR_Y_RATIO)
+        cat = CatBrain(metrics, sprite_w=size, sprite_h=size)
+        cat.set_mode("taskbar_only")
+        cat.update_taskbar_zones(True, 1032, ((1468, 1037, 1624, 1080),))
+        # Screenshot case: sprite 1367..1503 facing right, visible body ends ~1460 (< player at 1468)
+        cat.facing = "right"
+        self.assertIsNone(cat._icon_zone_overlap_top(1367.0))
+        cat.facing = "left"
+        self.assertIsNone(cat._icon_zone_overlap_top(1367.0 - 0.15 * size))
+
+        # Walking right into the player: leaps forward onto it (x and y both change during the hop)
+        cat.facing = "right"
+        cat.x, cat.y = 1300.0, float(1080 - ground_px)
+        cat._start_linear_move("taskbar_walk", "walk", 1500.0, cat.y, 118.0)
+        path: list[tuple[float, float]] = []
+        for _ in range(150):
+            cat.tick(0.02)
+            if cat._override_kind == "taskbar_hop":
+                path.append((cat.x, cat.y))
+        self.assertTrue(path, "never hopped onto the player")
+        xs = [p[0] for p in path]
+        self.assertGreater(max(xs) - min(xs), 30.0, "hop had no forward travel (not a parabola)")
+        self.assertLess(min(p[1] for p in path), 1037 - ground_px - 5, "apex not above the player")
+        self.assertAlmostEqual(cat.y + ground_px, 1037, delta=2.0)
+
+    def test_planted_paws_do_not_skate(self) -> None:
+        import brain
+        import win_screen
+
+        for size in (110, 196):
+            for anim, speed in (("walk", brain.TASKBAR_WALK_SPEED), ("trot_run", brain.TROT_RUN_SPEED)):
+                cat = brain.CatBrain(win_screen.get_screen_metrics(), size, size)
+                cat.x, cat.y = 100.0, float(cat._ledge_y())
+                cat._start_linear_move("desktop_walk", anim, 700.0, cat.y, speed)
+                start, turns, last = cat.x, 0, 0
+                while cat._auto_phase == "desktop_walk" and cat.x < 600.0:
+                    idx = cat.tick(1 / 144).frame_idx
+                    turns, last = turns + (idx < last), idx
+                cycles = turns + last / EXPECTED_FRAME_COUNTS[anim]
+                self.assertAlmostEqual((cat.x - start) / cycles, brain._CYCLE_LENGTH[anim] * size, delta=1.0)
+
+    def _continuous(self, old: tuple[str, int, str], new: tuple[str, int, str]) -> bool:
+        """Whether ``new`` can follow ``old`` without a visible jump of the body."""
+        import sprites
+        from transitions import _HOME
+
+        counts = sprites.ANIM_FRAME_COUNTS | sprites.TRANSITION_FRAME_COUNTS
+        ends = {a: (a, a) for a in sprites.ANIM_FRAME_COUNTS}
+        ends |= {"idle_sit": ("sit", "sit"), "taskbar_rest": ("lie", "lie"), "jump": ("stand", "stand")}
+        ends |= {"sit_transition": ("stand", "sit"), "lie_down": ("sit", "lie")}
+        ends |= {"turn_stand": ("stand", "nose"), "turn_sit": ("sit", "nose"), "dragged_in": ("stand", "dragged@26"), "dragged_out": ("dragged", "jump@88")}
+        for clip in sprites.TRANSITION_FRAME_COUNTS:
+            anim = clip.removesuffix("_in").removesuffix("_out")
+            if clip not in ends and clip.endswith("_out"):
+                ends[clip] = (anim, _HOME[anim])
+            elif clip not in ends:
+                ends[clip] = (_HOME[anim], anim)
+        ends["walk_in"], ends["trot_run_in"] = ("stand", "walk@32"), ("stand", "trot_run@28")
+
+        def poses(frame: tuple[str, int, str]) -> set[str]:
+            anim, idx, _ = frame
+            near = {f"{anim}@{i}" for i in range(idx - 3, idx + 4)}
+            first, last = ends[anim]
+            return near | ({first} if idx <= 3 else set()) | ({last} if idx >= counts[anim] - 4 else set())
+
+        return old[2] == new[2] and bool(poses(old) & poses(new))
+
+    def test_body_never_jumps_between_poses(self) -> None:
+        import random
+
+        import brain
+        from transitions import Transitions
+
+        metrics = self._make_metrics()
+        for seed, mode in ((1, "taskbar_only"), (2, "roam_all"), (3, "taskbar_only")):
+            rng = random.Random(seed)
+            cat = brain.CatBrain(metrics, 196, 196)
+            cat._rng.seed(seed)
+            cat.set_mode(mode)
+            body = Transitions(cat)
+            last = None
+            seen: set[str] = set()
+            for n in range(144 * 240):
+                if seed == 3 and rng.random() < 0.002:
+                    mx = int(cat.x + rng.uniform(0, 196))
+                    rng.choice((cat.on_click, cat.on_hover_enter, cat.on_hover_move))(mx, int(cat.y))
+                st = body.tick(1 / 144)
+                frame = (st.anim, st.frame_idx, st.facing)
+                if last is not None and not st.dissolve:
+                    self.assertTrue(self._continuous(last, frame), f"{last} -> {frame} (seed {seed}, tick {n})")
+                last = frame
+                seen.add(st.anim)
+            self.assertTrue({"sit_transition", "turn_stand", "walk_in", "walk_out", "lie_down"} <= seen, seen)
+
+    def test_cat_turns_and_gets_up_instead_of_flipping(self) -> None:
+        import brain
+        from transitions import Transitions
+
+        cat = brain.CatBrain(self._make_metrics(), 196, 196)
+        body = Transitions(cat)
+        cat._enter_pose("taskbar_rest", "taskbar_rest", 5.0)
+        for _ in range(300):
+            body.tick(1 / 144)
+        x = cat.x
+        cat._start_linear_move("taskbar_walk", "walk", x - 400.0, cat.y, 118.0)
+        order: list[str] = []
+        for _ in range(500):
+            st = body.tick(1 / 144)
+            if st.anim not in order[-1:]:
+                order.append(st.anim)
+            if st.anim == "walk":
+                break
+            if st.anim != "walk_in":
+                self.assertEqual(st.x, round(x), f"slid while in {st.anim}")
+        self.assertEqual(order, ["lie_down", "turn_sit", "sit_transition", "walk_in", "walk"])
+
+    def test_grabbing_the_cat_answers_at_once(self) -> None:
+        import brain
+        from transitions import Transitions
+
+        cat = brain.CatBrain(self._make_metrics(), 196, 196)
+        body = Transitions(cat)
+        cat._enter_pose("taskbar_sleep", "sleep", 5.0)
+        body.tick(1 / 144)  # still lying down
+        cat.on_drag_start(int(cat.x) + 90, int(cat.y) + 90)
+        cat.on_drag_move(int(cat.x) + 290, int(cat.y) - 110)
+        st = body.tick(1 / 144)
+        self.assertEqual((st.anim, st.x, st.dissolve > 0.0), ("dragged_in", int(round(cat.x)), True))
+        cat.on_drag_end()
+        self.assertEqual(body.tick(1 / 144).anim, "dragged_out")
+        # Interrupting dragged_out mid-air (e.g., set_stationary(True)) must dissolve instead of snapping to sit_transition
+        cat.set_stationary(True)
+        st_int = body.tick(1 / 144)
+        self.assertTrue(st_int.dissolve > 0.0 or self._continuous(("dragged_out", 0, st_int.facing), (st_int.anim, st_int.frame_idx, st_int.facing)))
+
+    def test_icon_perch_jump_to_desktop_stays_on_desktop(self) -> None:
+        import brain
+
+        metrics = self._make_metrics()
+        metrics = type(metrics)(
+            screen_w=metrics.screen_w,
+            screen_h=metrics.screen_h,
+            work_left=0,
+            work_top=0,
+            work_right=1920,
+            work_bottom=1080,
+            taskbar_left=0,
+            taskbar_top=1032,
+            taskbar_right=1920,
+            taskbar_bottom=1080,
+            taskbar_visible=True,
+            taskbar_auto_hidden=True,
+            live_tray_rect=(0, 1032, 1920, 1080),
+            taskbar_icon_zones=((760, 1032, 1160, 1080),),
+        )
+        cat = brain.CatBrain(metrics, 196, 196)
+        cat.set_mode("roam_all")
+        cat.x = 880.0
+        cat.y = float(1032 - round(196 * 0.98))
+        cat._on_icon_perch = True
+        cat._start_jump_to_desktop()
+        self.assertFalse(cat._on_icon_perch)
+        for _ in range(int(cat._phase_duration * 60) + 5):
+            cat.tick(1 / 60)
+        self.assertLess(cat.y, 1032 - round(196 * 0.98) - 20)
+        cat._enter_chase_butterfly(on_desktop=True)
+        for _ in range(20):
+            cat.tick(1 / 60)
+            self.assertNotEqual(cat._override_kind, "taskbar_hop", "Desktop pose was yanked back to taskbar")
+
+    def test_bubble_leaves_with_its_pose_and_clicks_wait_for_the_answer(self) -> None:
+        import brain
+        from transitions import Transitions
+
+        cat = brain.CatBrain(self._make_metrics(), 196, 196)
+        body = Transitions(cat)
+        cat._enter_edge_peek_pose()
+        cat._walk_back_inward("edge_peek_return", False)
+        self.assertFalse(any(body.tick(1 / 144).bubble_text for _ in range(400)), "an old bubble came back")
+
+        cat = brain.CatBrain(self._make_metrics(), 196, 196)
+        body = Transitions(cat)
+        cat._enter_pose("taskbar_sleep", "sleep", 5.0)
+        for _ in range(400):
+            body.tick(1 / 144)
+        chosen = cat.on_click(int(cat.x) + 150, int(cat.y))
+        for _ in range(30):  # an impatient user: the cat still gets to the first answer
+            body.tick(1 / 144)
+            self.assertEqual(cat.on_click(int(cat.x) + 150, int(cat.y)), chosen)
+
+    def test_in_between_clips_match_the_renderer(self) -> None:
+        import ast
+        from pathlib import Path
+
+        import sprites
+
+        tree = ast.parse((Path(PROJECT_ROOT) / "estudio-3d" / "anims.py").read_text(encoding="utf-8"))
+        leads = next(n.value for n in tree.body if isinstance(n, ast.AnnAssign | ast.Assign) and "LEADS" in ast.unparse(n).split("=")[0])
+        for key, value in zip(leads.keys, leads.values):
+            _home, frames, moving = value.elts
+            self.assertEqual(sprites.TRANSITION_FRAME_COUNTS[f"{key.value}_in"], frames.value)
+            self.assertEqual(f"{key.value}_out" in sprites.TRANSITION_FRAME_COUNTS, moving.value)
+
+    def test_paws_stay_on_the_visible_side_of_the_screen_floor(self) -> None:
+        import brain
+        import sprites
+
+        for size_name, px in sprites.SIZE_PRESETS.items():
+            cat = brain.CatBrain(self._make_metrics(), px, px)
+            visible = cat.metrics.screen_h - int(round(cat.y))  # sprite rows above the bottom of the screen
+            for anim, sides in sprites.build_all_sprites(size_name=size_name).items():
+                for idx in range(0, len(sides["right"]), 24):
+                    below = sides["right"][idx].getchannel("A").crop((0, visible, px, px))
+                    self.assertLess(below.getextrema()[1], 192, f"{size_name} {anim}[{idx}] is cut by the screen edge")
+
+    def test_speech_bubble_pops_in_and_fades_out(self) -> None:
+        from main import BUBBLE_POP_SEC, GatoMatzApp
+
+        app = GatoMatzApp(size_name="small", enable_tray=False, show_bubbles=True)
+        try:
+            app.brain._enter_pose("taskbar_sit", "idle_sit", 9.0)
+            app.brain._set_bubble("Miau!", 0.5)
+            levels = []
+            for _ in range(60):
+                app._step(1 / 60)
+                levels.append(app._bubble_level)
+            self.assertLess(levels[0], 0.3)
+            self.assertEqual(max(levels), 1.0)
+            self.assertEqual(levels[-1], 0.0)
+            self.assertLessEqual(max(abs(b - a) for a, b in zip(levels, levels[1:])), 1 / 60 / BUBBLE_POP_SEC + 1e-6)
+
+            state = app._last_state  # against the left border the whole text stays on the screen
+            state.x, state.facing, state.bubble_text = 0, "left", "Arranha, arranha~"
+            app._render_state(state)
+            (_text, _size, (bubble_x, _y), _level) = app._last_composite_key[2]
+            self.assertGreaterEqual(bubble_x - app.cat_offset_x, app._get_bubble_image(state.bubble_text).width / 2)
+        finally:
+            app.close()
+
+    def test_jump_is_parabola_with_crouch_and_landing(self) -> None:
+        import brain
+
+        plan = brain._plan_jump(900.0, 600.0, 40.0)  # leap UP 300px, apex 40px above target
+        total = brain._jump_total_sec(plan)
+        samples = [brain._jump_sample(total * i / 400, plan) for i in range(401)]
+        self.assertEqual(samples[0], (0.0, 900.0, 0))  # crouch
+        self.assertEqual(samples[-1][:2], (1.0, 600.0))
+        frames = [f for _u, _y, f in samples]
+        self.assertEqual(frames, sorted(frames))  # the pose never jumps back
+        self.assertEqual(frames[-1], EXPECTED_FRAME_COUNTS["jump"] - 1)  # settled after landing
+        self.assertLessEqual(max(b - a for a, b in zip(frames, frames[1:])), 2)  # and never skips ahead
+        self.assertAlmostEqual(min(y for _u, y, _f in samples), 560.0, delta=1.0)
+        # Ballistic: constant second difference of y in time while airborne
+        dt = total / 400
+        air = [y for u, y, f in samples if 0.0 < u < 1.0]
+        second = [air[i + 1] - 2 * air[i] + air[i - 1] for i in range(1, len(air) - 1)]
+        for d2 in second:
+            self.assertAlmostEqual(d2, brain.JUMP_GRAVITY * dt * dt, delta=1e-6)
+
+    def test_merge_zones_keeps_different_heights_apart(self) -> None:
+        from win_screen import _merge_horizontal_zones
+
+        merged = _merge_horizontal_zones([(1624, 1032, 1920, 1080), (1468, 1010, 1624, 1080), (850, 1032, 895, 1080), (895, 1032, 983, 1080)])
+        self.assertEqual(merged, ((850, 1032, 983, 1080), (1468, 1010, 1624, 1080), (1624, 1032, 1920, 1080)))
+
+
+if __name__ == "__main__":
+    unittest.main()

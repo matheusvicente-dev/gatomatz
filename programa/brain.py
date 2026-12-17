@@ -1,0 +1,1490 @@
+"""Autonomous behavior, physics, and interaction state machine for the desktop cat."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+import random
+
+from sprites import ANIM_FRAME_COUNTS, FLOOR_Y_RATIO, MASTER_FPS, TRANSITION_FRAME_COUNTS
+from win_screen import ScreenMetrics
+
+HOVER_INTERACTIONS: tuple[str, ...] = (
+    "hover_purr",
+    "hover_curious",
+    "hover_chase_paw",
+    "hover_stretch",
+)
+
+CLICK_INTERACTIONS: tuple[str, ...] = (
+    "click_meow",
+    "click_happy_hop",
+    "click_belly_roll",
+    "click_holy_blessing",
+)
+
+STATIONARY_ANIMATIONS: tuple[str, ...] = (
+    "idle_sit",
+    "idle_look_around",
+    "groom",
+    "taskbar_rest",
+    "loaf_knead",
+    "sleep",
+)
+
+SEATED_ANIMATIONS: frozenset[str] = frozenset(STATIONARY_ANIMATIONS)
+
+_LINEAR_MOVE_PHASES: frozenset[str] = frozenset(
+    (
+        "taskbar_walk",
+        "desktop_walk",
+        "desktop_trot",
+        "desktop_climb_approach",
+        "edge_peek_approach",
+        "edge_peek_return",
+        "corner_approach",
+        "edge_react_approach",
+        "edge_react_return",
+        "scratch_edge_approach",
+        "scratch_edge_return",
+    )
+)
+
+_HORIZONTAL_LOCOMOTION_PHASES: frozenset[str] = _LINEAR_MOVE_PHASES | frozenset(
+    ("jump_to_desktop", "jump_to_taskbar")
+)
+
+VALID_MODES: tuple[str, ...] = ("roam_all", "taskbar_only")
+HOVER_COOLDOWN_SEC = 1.6
+
+TASKBAR_WALK_SPEED = 118.0
+DESKTOP_WALK_SPEED = 132.0
+TROT_RUN_SPEED = 152.0
+MAX_TROT_DISTANCE = 420.0
+CLIMB_SPEED = 70.0
+EASE_RAMP_FRACTION = 0.18
+
+# Play once and hold the last frame; every other animation loops.
+_ONE_SHOT_ANIMS = frozenset({"corner_stretch", "edge_react"})
+
+# Ground covered by one gait cycle, in sprite widths: stride / duty / ORTHO_SCALE (estudio-3d/anims.py, cat_anatomy.py).
+_CYCLE_LENGTH: dict[str, float] = {"walk": 0.17 / 0.58 / 0.92, "trot_run": 0.20 / 0.45 / 0.92}
+GAITS = frozenset(_CYCLE_LENGTH)
+
+# Maps each interaction to (bubble_text, duration_sec, [(kind, rx, ry, vx, vy, max_life, text), ...])
+# rx/ry are fractions of the sprite, placed around the head of each 3D pose as it faces right (mirrored when facing left).
+_INTERACTION_SPECS: dict[
+    str,
+    tuple[str, float, tuple[tuple[str, float, float, float, float, float, str | None], ...]],
+] = {
+    "hover_purr": (
+        "prrr~",
+        1.35,
+        (
+            ("heart", 0.34, 0.54, -5.0, -9.0, 1.25, None),
+            ("heart", 0.86, 0.50, 5.0, -8.5, 1.15, None),
+        ),
+    ),
+    "hover_curious": (
+        "Hum?",
+        1.25,
+        (("question", 0.84, 0.50, 4.5, -8.0, 1.20, None),),
+    ),
+    "hover_chase_paw": (
+        "paf!",
+        1.15,
+        (
+            ("swish", 0.84, 0.62, 8.0, -7.0, 0.90, None),
+            ("sparkle", 0.36, 0.52, -6.0, -9.5, 0.95, None),
+        ),
+    ),
+    "hover_stretch": (
+        "aaaah~",
+        1.40,
+        (
+            ("sparkle", 0.32, 0.56, -3.0, -9.0, 1.25, None),
+            ("sparkle", 0.92, 0.60, 6.0, -9.0, 1.25, None),
+        ),
+    ),
+    "click_meow": (
+        "Miau!",
+        1.45,
+        (
+            ("note", 0.34, 0.54, -6.0, -10.0, 1.25, None),
+            ("note", 0.86, 0.48, 6.0, -11.5, 1.35, None),
+        ),
+    ),
+    "click_happy_hop": (
+        "Eba!",
+        1.20,
+        (
+            ("star", 0.32, 0.35, -7.5, -11.0, 1.15, None),
+            ("star", 0.94, 0.46, 7.5, -11.0, 1.15, None),
+        ),
+    ),
+    "click_belly_roll": (
+        "Carinho!",
+        1.55,
+        (
+            ("heart", 0.32, 0.62, -5.5, -10.0, 1.40, None),
+            ("heart", 0.90, 0.66, 5.5, -11.0, 1.45, None),
+        ),
+    ),
+    "click_holy_blessing": (  # the halo is part of the 3D pose
+        "Bênção felina!",
+        1.85,
+        (
+            ("cross_glow", 0.87, 0.58, 0.0, -4.5, 1.65, None),
+            ("sparkle", 0.32, 0.56, -6.5, -9.5, 1.45, None),
+            ("sparkle", 0.86, 0.80, 6.5, -5.0, 1.45, None),
+        ),
+    ),
+}
+_KNEAD_HEARTS = (
+    ("heart", 0.34, 0.54, -4.5, -9.0, 1.25, None),
+    ("heart", 0.86, 0.50, 4.5, -9.5, 1.30, None),
+)
+
+
+def _lerp(a: float, b: float, t: float) -> float:
+    return a + (b - a) * t
+
+
+JUMP_GRAVITY = 2400.0  # px/s^2: one gravity for every jump keeps hops and big leaps consistent
+JUMP_CROUCH_SEC = 0.12  # coiled crouch before take-off (jump phase 0-1)
+JUMP_LAND_SEC = 0.24  # cushioned landing + settle (jump phase 6-8)
+
+
+def _plan_jump(y0: float, y1: float, clear: float) -> tuple[float, float, float, float, float]:
+    """Ballistic jump from y0 to y1 whose apex clears the higher end by ``clear`` px.
+
+    Returns ``(y0, y1, apex_y, time_to_apex, flight_time)``; x moves linearly in time, so the
+    path is a true parabola under JUMP_GRAVITY.
+    """
+    apex = min(y0, y1) - max(0.0, clear)
+    t1 = math.sqrt(2.0 * (y0 - apex) / JUMP_GRAVITY)
+    return y0, y1, apex, t1, t1 + math.sqrt(2.0 * (y1 - apex) / JUMP_GRAVITY)
+
+
+def _jump_total_sec(plan: tuple[float, float, float, float, float]) -> float:
+    return JUMP_CROUCH_SEC + plan[4] + JUMP_LAND_SEC
+
+
+def _jump_frame_at(phase: float) -> int:
+    """Sprite frame for a jump phase: 0-1 crouch, 1-6 flight, 6-8 landing (matches a_jump in estudio-3d/anims.py)."""
+    count = ANIM_FRAME_COUNTS["jump"]
+    return min(count - 1, int(phase / 8.0 * count))
+
+
+def _jump_sample(elapsed: float, plan: tuple[float, float, float, float, float]) -> tuple[float, float, int]:
+    """``(horizontal progress 0..1, y, jump frame)`` at ``elapsed``: crouch -> parabola -> landing."""
+    y0, y1, apex, t1, flight = plan
+    t = elapsed - JUMP_CROUCH_SEC
+    if t <= 0.0:
+        return 0.0, y0, _jump_frame_at(elapsed / JUMP_CROUCH_SEC)
+    if t < flight:
+        u = t / flight
+        return u, apex + 0.5 * JUMP_GRAVITY * (t - t1) ** 2, _jump_frame_at(1.0 + 5.0 * u)
+    return 1.0, y1, _jump_frame_at(6.0 + 2.0 * (t - flight) / JUMP_LAND_SEC)
+
+
+def _ease_cubic_trapezoid(progress: float, ramp: float = EASE_RAMP_FRACTION) -> float:
+    """C2-continuous ease-in / linear / ease-out curve with cubic ramps at both ends."""
+    p = max(0.0, min(1.0, progress))
+    r = max(0.01, min(0.45, ramp))
+    v_cruise = 1.0 / (1.0 - (2.0 / 3.0) * r)
+    if p < r:
+        s = p / r
+        return v_cruise * r * (s * s - (s * s * s) / 3.0)
+    if p > 1.0 - r:
+        u = (1.0 - p) / r
+        return 1.0 - v_cruise * r * (u * u - (u * u * u) / 3.0)
+    return v_cruise * r * (2.0 / 3.0) + v_cruise * (p - r)
+
+
+@dataclass
+class Particle:
+    """Floating VFX particle emitted around the cat in sprite-relative coords."""
+
+    kind: str
+    x: float
+    y: float
+    vx: float
+    vy: float
+    life: float
+    max_life: float
+    text: str | None = None
+
+
+@dataclass
+class CatRenderState:
+    """Snapshot consumed by the tkinter renderer on every frame."""
+
+    x: int
+    y: int
+    anim: str
+    facing: str
+    frame_idx: int
+    particles: list[Particle]
+    bubble_text: str | None
+    mode: str
+    stationary: bool = False
+    summoned: bool = False
+    dissolve: float = 0.0  # seconds of cross-fade, when this frame does not follow from the previous one
+
+
+class _ShuffledBag:
+    """Yields every option in shuffled order without back-to-back repeats."""
+
+    def __init__(self, items: tuple[str, ...], rng: random.Random) -> None:
+        self._items = items
+        self._rng = rng
+        self._bag: list[str] = []
+        self._last: str | None = None
+
+    def next(self) -> str:
+        if not self._bag:
+            self._bag = list(self._items)
+            self._rng.shuffle(self._bag)
+            if self._last is not None and len(self._bag) > 1 and self._bag[-1] == self._last:
+                self._bag[0], self._bag[-1] = self._bag[-1], self._bag[0]
+        choice = self._bag.pop()
+        self._last = choice
+        return choice
+
+
+class CatBrain:
+    """State machine managing desktop roaming, taskbar perching, and interactions."""
+
+    def __init__(self, metrics: ScreenMetrics, sprite_w: int, sprite_h: int) -> None:
+        self._rng = random.Random(42)
+        self._hover_bag = _ShuffledBag(HOVER_INTERACTIONS, self._rng)
+        self._click_bag = _ShuffledBag(CLICK_INTERACTIONS, self._rng)
+        self._stationary_bag = _ShuffledBag(STATIONARY_ANIMATIONS, self._rng)
+        self._taskbar_idle_bag = _ShuffledBag(
+            (
+                "taskbar_sit",
+                "idle_look_around",
+                "taskbar_rest",
+                "taskbar_groom",
+                "taskbar_loaf_knead",
+                "taskbar_sleep",
+            ),
+            self._rng,
+        )
+        self._taskbar_action_bag = _ShuffledBag(
+            (
+                "taskbar_walk",
+                "taskbar_walk",
+                "edge_peek",
+                "corner_stretch",
+                "edge_react",
+                "scratch_edge",
+                "play_yarn",
+                "chase_butterfly",
+                "jump_to_desktop",
+                "jump_to_desktop",
+            ),
+            self._rng,
+        )
+        self._desktop_action_bag = _ShuffledBag(
+            (
+                "desktop_walk",
+                "desktop_walk",
+                "desktop_trot",
+                "desktop_climb",
+                "edge_peek",
+                "edge_react",
+                "scratch_edge",
+                "play_yarn",
+                "chase_butterfly",
+                "loaf_knead",
+                "idle_look_around",
+            ),
+            self._rng,
+        )
+
+        self.metrics = metrics
+        self.sprite_w = max(1, int(sprite_w))
+        self.sprite_h = max(1, int(sprite_h))
+        self.mode = "roam_all"
+        self.stationary = False
+        self.summoned = False
+
+        self.x = float(self._clamp_x((metrics.taskbar_left + metrics.taskbar_right - self.sprite_w) // 2))
+        self.y = float(self._ledge_y())
+        self.anim = "idle_sit"
+        self.facing = "right"
+        self._anim_time = 0.0
+        self.frame_idx = 0
+
+        self.particles: list[Particle] = []
+        self.bubble_text: str | None = None
+        self._bubble_timer = 0.0
+
+        self._held = False  # still moving to the pose of the current animation
+        self._hover_cooldown = 0.0
+        self._last_hover_kind: str = HOVER_INTERACTIONS[0]
+
+        self._dragging = False
+        self._drag_offset_x = 0.0
+        self._drag_offset_y = 0.0
+        self._fall_vy = 0.0
+
+        # Active temporary interaction or fall/taskbar-hop state
+        self._override_kind: str | None = None  # "hover", "click", "fall", "taskbar_hop", or None
+        self._override_timer = 0.0
+        self._hop_base_y = self.y
+        self._hop_duration = 1.0
+        self._on_icon_perch = False
+        self._hop_target_y = self.y
+        self._hop_start_x = self.x
+        self._hop_target_x = self.x
+        self._jump_plan = _plan_jump(self.y, self.y, 0.0)
+        self._jump_frame: int | None = None  # pins the "jump" sprite frame to the jump's real phase
+        self._land_left = 0.0
+        self._land_phase = 6.0  # jump phase at touchdown, where the landing takes over
+        self._hop_resume_anim = "idle_sit"
+
+        # Autonomous movement state
+        self._auto_phase = "taskbar_sit"
+        self._phase_timer = 1.4
+        self._phase_duration = 1.4
+        self._sleep_zzz_timer = 0.0
+        self._desktop_steps_left = 0
+
+        self._move_start_x = self.x
+        self._move_start_y = self.y
+        self._move_target_x = self.x
+        self._move_target_y = self.y
+        self._climb_target_y = self.y
+
+        self._gait_total = 0  # frames of the current walk or trot, from standing to standing
+        self.gait = (0.0, 0)  # (frames walked, total)
+
+        # Screen-geometry context
+        self._edge_side = "left"
+        self._edge_return_y = self.y
+        self._edge_was_desktop = False
+
+    def _ground_px(self) -> int:
+        return int(round(self.sprite_h * FLOOR_Y_RATIO))
+
+    def _max_x(self) -> int:
+        return max(0, self.metrics.screen_w - self.sprite_w)
+
+    def _max_y(self) -> int:
+        return max(0, self.metrics.screen_h - self._ground_px())
+
+    def _clamp_x(self, val: float) -> float:
+        return max(0.0, min(float(self._max_x()), float(val)))
+
+    def _clamp_y(self, val: float) -> float:
+        return max(0.0, min(float(self._max_y()), float(val)))
+
+    def _clamp_pos(self) -> None:
+        self.x = self._clamp_x(self.x)
+        self.y = self._clamp_y(self.y)
+
+    def _ledge_y(self) -> float:
+        """Top-left Y coordinate where the cat's paws sit flush on the desktop floor."""
+        floor_y = self.metrics.work_bottom
+        return self._clamp_y(max(0.0, float(floor_y - self._ground_px())))
+
+    def _icon_zone_overlap_top(self, x_pos: float) -> int | None:
+        """Return icon zone top Y if the cat's paws (not its transparent sprite margins) are over one."""
+        zones = getattr(self.metrics, "taskbar_icon_zones", ())
+        if not self.metrics.taskbar_visible or not zones:
+            return None
+        # Visible body spans ~0.17-0.68 of the sprite facing right (mirrored facing left), so the
+        # cat stands on something only when its body centre is over it, never on a sprite margin.
+        center = x_pos + self.sprite_w * (0.44 if self.facing == "right" else 0.56)
+        foot_l = center - self.sprite_w * 0.08
+        foot_r = center + self.sprite_w * 0.08
+        tops: list[int] = []
+        for zl, zt, zr, _zb in zones:
+            if foot_r > zl and foot_l < zr:
+                tops.append(int(zt))
+        return min(tops) if tops else None
+
+    def _floor_y_for_x(self, x_pos: float | None = None) -> float:
+        """Floor Y at X: base screen floor, or icon top edge when over revealed taskbar icons."""
+        base_y = self._ledge_y()
+        xp = self.x if x_pos is None else float(x_pos)
+        icon_top = self._icon_zone_overlap_top(xp)
+        if icon_top is None:
+            return base_y
+        perch_y = self._clamp_y(max(0.0, float(icon_top - self._ground_px())))
+        return min(base_y, perch_y)
+
+    def _settle_on_floor(self) -> None:
+        floor = self._floor_y_for_x(self.x)
+        if abs(self.y - floor) <= 6.0:  # any further is a hop, see _follow_floor
+            self.y = floor
+            self._on_icon_perch = self._icon_zone_overlap_top(self.x) is not None
+
+    def _is_on_ledge(self, tolerance: float = 4.0) -> bool:
+        if abs(self.y - self._ledge_y()) <= tolerance:
+            return True
+        if self._on_icon_perch and abs(self.y - self._floor_y_for_x(self.x)) <= tolerance:
+            return True
+        return False
+
+    def update_taskbar_zones(
+        self,
+        visible: bool,
+        taskbar_top: int,
+        icon_zones: tuple[tuple[int, int, int, int], ...],
+    ) -> None:
+        """Refresh live revealed-taskbar icon zones without altering screen/work bounds."""
+        self.metrics.taskbar_visible = bool(visible)
+        self.metrics.taskbar_top = int(taskbar_top)
+        self.metrics.taskbar_icon_zones = tuple(icon_zones)
+
+    def _work_x_bounds(self) -> tuple[float, float]:
+        left = self._clamp_x(self.metrics.work_left + 12)
+        right = self._clamp_x(self.metrics.work_right - self.sprite_w - 12)
+        if right < left:
+            return 0.0, float(self._max_x())
+        return left, right
+
+    def _desktop_y_bounds(self) -> tuple[float, float]:
+        ledge = self._ledge_y()
+        top = self._clamp_y(self.metrics.work_top + 36)
+        bottom = max(top, ledge - 48.0)
+        return top, bottom
+
+    def _face_toward(self, target_x: float) -> None:
+        center = self.x + self.sprite_w * 0.5
+        slack = self.sprite_w * 0.15  # turning around is a real move now: not for a cursor wobbling over the cat
+        if target_x < center - slack:
+            self.facing = "left"
+        elif target_x > center + slack:
+            self.facing = "right"
+
+    def _face_for_dx(self, dx: float) -> None:
+        """Face horizontally according to displacement delta, ignoring sprite center offset."""
+        if dx < -0.5:
+            self.facing = "left"
+        elif dx > 0.5:
+            self.facing = "right"
+
+    @property
+    def airborne(self) -> bool:
+        """Held by the user, falling or hopping."""
+        return self._dragging or self._override_kind in ("fall", "taskbar_hop")
+
+    @property
+    def reacting(self) -> bool:
+        """Answering a click or a hover."""
+        return self._override_kind in ("click", "hover")
+
+    def _set_anim(self, anim: str) -> None:
+        if self.anim != anim:
+            self.anim = anim
+            self._anim_time = 0.0
+            self.frame_idx = 0
+            self._jump_frame = None
+            self.bubble_text = None
+            self._bubble_timer = 0.0
+            # Icons sit around the head of the pose that emitted them, so they leave with it (or never show up).
+            self.particles = [p for p in self.particles if p.life < p.max_life]
+            for p in self.particles:
+                p.life = min(p.life, 0.30)
+
+    def _set_bubble(self, text: str | None, duration: float) -> None:
+        if text is None:
+            return
+        self.bubble_text = text
+        self._bubble_timer = max(0.2, duration)
+
+    def _emit_particles(
+        self,
+        specs: tuple[tuple[str, float, float, float, float, float, str | None], ...],
+    ) -> None:
+        left = self.facing == "left"
+        margin = 0.14 * self.sprite_w  # keeps a whole icon on screen when the cat is against the border
+        for kind, rx, ry, vx, vy, max_life, text in specs:
+            x = self.sprite_w * (1.0 - rx if left else rx)
+            self.particles.append(
+                Particle(
+                    kind=kind,
+                    x=max(margin - self.x, min(self.metrics.screen_w - margin - self.x, x)),
+                    y=self.sprite_h * ry,
+                    vx=-vx if left else vx,
+                    vy=vy,
+                    life=max_life,
+                    max_life=max_life,
+                    text=text,
+                )
+            )
+
+    def _spawn_interaction_vfx(self, interaction: str) -> None:
+        bubble, duration, specs = _INTERACTION_SPECS[interaction]
+        self._set_bubble(bubble, duration)
+        self._emit_particles(specs)
+
+    def _spawn_zzz(self) -> None:
+        self._emit_particles((("zzz", 0.80, 0.80, 6.0, -14.0, 1.9, "zzz"),))
+
+    def update_metrics(self, metrics: ScreenMetrics, sprite_w: int, sprite_h: int) -> None:
+        """Update screen bounds and sprite size, keeping the cat clamped and grounded."""
+        was_on_ledge = self._is_on_ledge() and not self._dragging
+        self.metrics = metrics
+        self.sprite_w = max(1, int(sprite_w))
+        self.sprite_h = max(1, int(sprite_h))
+        if was_on_ledge:
+            self.y = self._floor_y_for_x(self.x) if self._on_icon_perch else self._ledge_y()
+        self._clamp_pos()
+
+    def set_mode(self, mode: str) -> None:
+        """Switch roaming mode between 'roam_all' and 'taskbar_only'."""
+        if mode not in VALID_MODES:
+            raise ValueError(f"Unsupported mode {mode!r}; expected one of {VALID_MODES}")
+        self.mode = mode
+        if (
+            mode == "taskbar_only"
+        ):
+            self._edge_was_desktop = False
+            self._desktop_steps_left = 0
+            if not self.stationary and not self._dragging:
+                if not self._is_on_ledge():
+                    self._start_fall()
+                elif (
+                    self._auto_phase.startswith("desktop_")
+                    or self._auto_phase in ("jump_to_desktop", "jump_to_taskbar")
+                ):
+                    self.y = self._ledge_y()
+                    self._enter_taskbar_sit(duration=1.1)
+
+    def set_summoned(self, summoned: bool) -> None:
+        """Update whether the cat is currently summoned above normal windows."""
+        self.summoned = bool(summoned)
+
+    def set_stationary(self, stationary: bool) -> None:
+        """Enable or disable 'Ficar Parado' mode, locking (x, y) in place."""
+        new_val = bool(stationary)
+        if new_val == self.stationary:
+            return
+        self.stationary = new_val
+        if self.stationary:
+            # Cancel any autonomous locomotion or fall immediately without altering (x, y).
+            if self._override_kind == "click" and self.anim == "click_happy_hop":
+                self.y = self._clamp_y(self._hop_base_y)
+                self._override_kind = None
+                self._override_timer = 0.0
+            elif self._override_kind == "fall":
+                self._override_kind = None
+                self._fall_vy = 0.0
+            self._move_start_x = self.x
+            self._move_start_y = self.y
+            self._move_target_x = self.x
+            self._move_target_y = self.y
+            self._climb_target_y = self.y
+            self._clamp_pos()
+            if not self._dragging and self._override_kind is None:
+                self._enter_stationary_pose(initial=True)
+        else:
+            if not self._dragging:
+                if self.mode == "taskbar_only":
+                    self._edge_was_desktop = False
+                    self._desktop_steps_left = 0
+                    floor_here = self._floor_y_for_x(self.x)
+                    if self.y < floor_here - 3.0:
+                        self._start_fall()
+                    else:
+                        if self._override_kind != "click":
+                            self._override_kind = None
+                            self._override_timer = 0.0
+                        self.y = floor_here
+                        self._on_icon_perch = self._icon_zone_overlap_top(self.x) is not None
+                        if self._override_kind is None:
+                            self._enter_taskbar_sit(duration=1.1)
+                elif self._override_kind is None:
+                    if self._is_on_ledge():
+                        self._enter_taskbar_sit(duration=1.1)
+                    else:
+                        self._desktop_steps_left = max(2, self._desktop_steps_left)
+                        self._pick_next_desktop_phase()
+
+    def on_summon(self, target_x: int | None = None, target_y: int | None = None) -> None:
+        """Bring the cat to a welcoming pose and clamp/move inside screen bounds."""
+        self.summoned = True
+        if target_x is not None:
+            self.x = float(target_x)
+        if target_y is not None:
+            self.y = float(target_y)
+        self._clamp_pos()
+
+        self._dragging = False
+        self._fall_vy = 0.0
+        self._on_icon_perch = (
+            self._icon_zone_overlap_top(self.x) is not None
+            and abs(self.y - self._floor_y_for_x(self.x)) <= 6.0
+        )
+        self._override_kind = "click"
+        self._override_timer = _INTERACTION_SPECS["click_meow"][1]
+        self._hop_base_y = self.y
+        self._hop_duration = self._override_timer
+        self._set_anim("click_meow")
+        self._set_bubble("Oi! Me chamou?", 1.8)
+        self._emit_particles(_INTERACTION_SPECS["click_meow"][2] + (("heart", 0.88, 0.70, 5.0, -9.0, 1.35, None),))
+
+    def on_hover_enter(self, mouse_x: int, mouse_y: int) -> str:
+        """Face cursor and trigger a non-repeating hover reaction when off cooldown."""
+        self.on_hover_move(mouse_x, mouse_y)
+        if self._dragging or self._hover_cooldown > 0.0 or self._override_kind in ("click", "fall", "taskbar_hop"):
+            return self._last_hover_kind
+
+        self._face_toward(float(mouse_x))
+        chosen = self._hover_bag.next()
+        self._last_hover_kind = chosen
+        self._hover_cooldown = HOVER_COOLDOWN_SEC
+        _, duration, _ = _INTERACTION_SPECS[chosen]
+        self._override_kind = "hover"
+        self._override_timer = duration
+        self._set_anim(chosen)
+        self._spawn_interaction_vfx(chosen)
+        return chosen
+
+    def on_hover_move(self, mouse_x: int, mouse_y: int) -> None:
+        """Watch the cursor while hovered, when the cat has nothing better to do."""
+        if self.anim in ("idle_sit", "idle_look_around"):  # a cat that is doing something will not stop just to turn
+            self._face_toward(float(mouse_x))
+
+    def on_click(self, mouse_x: int, mouse_y: int) -> str:
+        """Immediately trigger a shuffled non-repeating click interaction."""
+        answering = self._override_kind == "click" and (self._held or self.y < self._hop_base_y - 3.0)
+        if answering or self._override_kind in ("fall", "taskbar_hop"):  # on its way to a pose, or off the floor
+            return self._click_bag._last or CLICK_INTERACTIONS[0]
+        self._face_toward(float(mouse_x))
+        chosen = self._click_bag.next()
+        _, duration, _ = _INTERACTION_SPECS[chosen]
+
+        if self._override_kind == "click" and self.anim == "click_happy_hop":
+            self.y = self._clamp_y(self._hop_base_y)
+
+        self._dragging = False
+        self._override_kind = "click"
+        self._override_timer = duration
+        self._hop_base_y = self.y
+        self._hop_duration = duration
+        self._set_anim(chosen)
+        self._spawn_interaction_vfx(chosen)
+        return chosen
+
+    def on_drag_start(self, mouse_x: int, mouse_y: int) -> None:
+        """Begin dragging the cat and switch to the 'dragged' pose."""
+        self._dragging = True
+        self._fall_vy = 0.0
+        self._override_kind = None
+        self._override_timer = 0.0
+        self.bubble_text = None
+        self._bubble_timer = 0.0
+        self._drag_offset_x = float(mouse_x) - self.x
+        self._drag_offset_y = float(mouse_y) - self.y
+        self._set_anim("dragged")
+
+    def on_drag_move(self, x: int, y: int) -> None:
+        """Move the dragged cat with the pointer while staying strictly inside screen bounds."""
+        if not self._dragging:
+            self.on_drag_start(x, y)
+            return
+        self.x = self._clamp_x(float(x) - self._drag_offset_x)
+        self.y = self._clamp_y(float(y) - self._drag_offset_y)
+        self._set_anim("dragged")
+
+    def _start_fall(self) -> None:
+        """Initiate a straight-down gravity fall onto the floor ledge at current X."""
+        self._override_kind = "fall"
+        self._override_timer = 0.0
+        self._edge_was_desktop = False
+        self._on_icon_perch = False
+        self._move_start_x = self.x
+        self._move_start_y = self.y
+        self._move_target_x = self.x
+        self._move_target_y = self._floor_y_for_x(self.x)
+        self._fall_vy = max(80.0, self._fall_vy)
+        self._land_left = 0.0
+        self._set_anim("jump")
+
+    def _start_taskbar_hop(self, target_y: float, going_up: bool) -> None:
+        """Hop onto or down from taskbar icon zones; while walking, leap forward in a parabola."""
+        dx = 0.0
+        if not self.stationary and self._auto_phase in _LINEAR_MOVE_PHASES:
+            remaining = self._move_target_x - self.x
+            dx = math.copysign(min(abs(remaining), self.sprite_w * 0.35), remaining)
+        self._hop_start_x = self.x
+        self._hop_target_x = self._clamp_x(self.x + dx)
+        if dx:
+            target_y = self._floor_y_for_x(self._hop_target_x)
+            going_up = self._icon_zone_overlap_top(self._hop_target_x) is not None
+        self._override_kind = "taskbar_hop"
+        self._jump_plan = _plan_jump(self.y, float(target_y), 18.0 if target_y < self.y - 1.0 else 10.0)
+        self._hop_duration = _jump_total_sec(self._jump_plan)
+        self._override_timer = self._hop_duration
+        self._hop_target_y = float(target_y)
+        self._on_icon_perch = going_up
+        self._hop_resume_anim = self.anim if self.anim != "jump" else "idle_sit"
+        self._set_anim("jump")
+
+    def on_drag_end(self) -> None:
+        """Release the cat: park in place when stationary, otherwise fall onto floor."""
+        if not self._dragging:
+            return
+        self._dragging = False
+        self._clamp_pos()
+
+        if self.stationary:
+            self._on_icon_perch = self._icon_zone_overlap_top(self.x) is not None and abs(self.y - self._floor_y_for_x(self.x)) <= 6.0
+            self._enter_stationary_pose(initial=True)
+            return
+
+        ledge = self._floor_y_for_x(self.x)
+        if abs(self.y - ledge) <= 3.0 or self.y > ledge:
+            self.y = ledge
+            self._on_icon_perch = self._icon_zone_overlap_top(self.x) is not None
+            self._enter_taskbar_sit(duration=1.2)
+            return
+
+        self._start_fall()
+
+    def _enter_pose(
+        self,
+        phase: str,
+        anim: str,
+        duration: float,
+        bubble: str | None = None,
+    ) -> None:
+        self._auto_phase = phase
+        self._phase_duration = duration
+        self._phase_timer = duration
+        if anim == "sleep":
+            self._sleep_zzz_timer = 0.2
+        self._set_anim(anim)
+        if bubble is not None:
+            self._set_bubble(bubble, min(1.8, duration))
+
+    def _enter_stationary_pose(self, initial: bool = False) -> None:
+        anim = "idle_sit" if initial and self.anim not in SEATED_ANIMATIONS else self._stationary_bag.next()
+        duration = self._rng.uniform(1.8, 3.0)
+        bubble: str | None = None
+        if anim == "taskbar_rest" and self._rng.random() < 0.45:
+            bubble = "Aconchego~"
+        elif anim == "loaf_knead":
+            bubble = "Pãozinho~"
+        self._enter_pose(
+            phase="stationary_idle",
+            anim=anim,
+            duration=duration,
+            bubble=bubble,
+        )
+        if anim == "loaf_knead":
+            self._emit_particles(_KNEAD_HEARTS)
+
+    def _enter_taskbar_sit(self, duration: float | None = None) -> None:
+        self._settle_on_floor()
+        dur = duration if duration is not None else self._rng.uniform(1.2, 2.0)
+        self._enter_pose("taskbar_sit", "idle_sit", dur)
+
+    def _start_linear_move(
+        self,
+        phase: str,
+        anim: str,
+        target_x: float,
+        target_y: float,
+        speed: float,
+    ) -> None:
+        self._move_start_x = self.x
+        self._move_start_y = self.y
+        self._move_target_x = self._clamp_x(target_x)
+        self._move_target_y = self._clamp_y(target_y)
+        dx, dy = self._move_target_x - self._move_start_x, self._move_target_y - self._move_start_y
+        dist = math.hypot(dx, dy)
+        # Whole cycles plus the closing step, so every walk ends with all four paws planted.
+        count, closing = ANIM_FRAME_COUNTS[anim], TRANSITION_FRAME_COUNTS[f"{anim}_out"]
+        per_frame = _CYCLE_LENGTH[anim] * self.sprite_w / count
+        self._gait_total = max(1, round((dist / per_frame - closing) / count)) * count + closing
+        self.gait = (0.0, self._gait_total)
+        stride = self._gait_total * per_frame  # ground those steps really cover
+        if dist > 0.0 and not phase.endswith("_approach"):  # only a screen edge has to be reached exactly
+            self._move_target_x = self._clamp_x(self._move_start_x + dx * stride / dist)
+            self._move_target_y = self._clamp_y(self._move_start_y + dy * stride / dist)
+        self._face_for_dx(dx)
+        self._auto_phase = phase
+        self._phase_duration = max(dist, stride * 0.6) / max(1.0, speed)
+        self._phase_timer = self._phase_duration
+        self._set_anim(anim)
+
+    def _start_taskbar_walk(self) -> None:
+        left, right = self._work_x_bounds()
+        span = max(80.0, right - left)
+        offset = self._rng.uniform(0.18 * span, 0.42 * span)
+        direction = -1.0 if self.x > (left + right) * 0.5 else 1.0
+        if self._rng.random() < 0.35:
+            direction *= -1.0
+        target_x = self._clamp_x(max(left, min(right, self.x + direction * offset)))
+        if abs(target_x - self.x) < 40.0:
+            target_x = right if self.x - left < right - self.x else left
+        self._settle_on_floor()
+        self._start_linear_move("taskbar_walk", "walk", target_x, self.y, TASKBAR_WALK_SPEED)
+
+    def _pick_edge_side(self) -> str:
+        max_x = float(self._max_x())
+        if max_x <= 0.0:
+            return "left"
+        if self.x <= max_x * 0.45:
+            return "left"
+        if self.x >= max_x * 0.55:
+            return "right"
+        return self._rng.choice(("left", "right"))
+
+    def _start_edge_peek(self, on_desktop: bool = False) -> None:
+        if self.mode == "taskbar_only":
+            on_desktop = False
+        self._edge_side = self._pick_edge_side()
+        self._edge_was_desktop = on_desktop
+        edge_x = 0.0 if self._edge_side == "left" else float(self._max_x())
+        if not on_desktop:
+            self._settle_on_floor()
+        self._edge_return_y = target_y = self.y
+        if abs(self.x - edge_x) <= 4.0:
+            self.x = edge_x
+            self._enter_edge_peek_pose()
+            return
+        speed = DESKTOP_WALK_SPEED if on_desktop else TASKBAR_WALK_SPEED
+        self._start_linear_move("edge_peek_approach", "walk", edge_x, target_y, speed)
+
+    def _enter_edge_peek_pose(self) -> None:
+        self.facing = "left" if self._edge_side == "left" else "right"
+        self._auto_phase = "edge_peek"
+        self._phase_duration = self._rng.uniform(1.3, 1.8)
+        self._phase_timer = self._phase_duration
+        self._set_anim("edge_peek")
+        self._set_bubble("Psiu~", 1.5)
+
+    def _start_corner_stretch(self) -> None:
+        self._edge_side = self._pick_edge_side()
+        corner_x = 0.0 if self._edge_side == "left" else float(self._max_x())
+        self._settle_on_floor()
+        if abs(self.x - corner_x) <= 4.0:
+            self.x = corner_x
+            self._enter_corner_stretch_pose()
+            return
+        self._start_linear_move("corner_approach", "walk", corner_x, self.y, TASKBAR_WALK_SPEED)
+
+    def _enter_corner_stretch_pose(self) -> None:
+        self.facing = "right" if self._edge_side == "left" else "left"
+        self._auto_phase = "corner_stretch"
+        self._phase_duration = self._rng.uniform(1.4, 2.0)
+        self._phase_timer = self._phase_duration
+        self._set_anim("corner_stretch")
+        self._set_bubble("Que cantinho bom~", 1.7)
+
+    def _start_edge_react(self, on_desktop: bool = False) -> None:
+        if self.mode == "taskbar_only":
+            on_desktop = False
+        self._edge_side = self._pick_edge_side()
+        self._edge_was_desktop = on_desktop
+        margin = 6.0
+        border_x = margin if self._edge_side == "left" else max(0.0, float(self._max_x()) - margin)
+        if not on_desktop:
+            self._settle_on_floor()
+        self._edge_return_y = target_y = self.y
+        if abs(self.x - border_x) <= 12.0:
+            self._enter_edge_react_pose()
+            return
+        speed = DESKTOP_WALK_SPEED if on_desktop else TASKBAR_WALK_SPEED
+        self._start_linear_move("edge_react_approach", "walk", border_x, target_y, speed)
+
+    def _enter_edge_react_pose(self) -> None:
+        self._edge_side = "left" if self.x <= self._max_x() * 0.5 else "right"
+        self.facing = "left" if self._edge_side == "left" else "right"
+        self._auto_phase = "edge_react"
+        self._phase_duration = self._rng.uniform(1.3, 1.8)
+        self._phase_timer = self._phase_duration
+        self._set_anim("edge_react")
+        self._set_bubble(self._rng.choice(("Fim da tela!", "Opa, acabou?")), 1.5)
+        self._emit_particles((("question", 0.94, 0.52, 2.0, -8.5, 1.15, None),))
+
+    def _walk_back_inward(self, phase: str, on_desktop: bool) -> None:
+        if self.mode == "taskbar_only":
+            on_desktop = False
+        inward = self._rng.uniform(90.0, 180.0)
+        if self._edge_side == "left":
+            target_x = self._clamp_x(self.x + inward)
+        else:
+            target_x = self._clamp_x(self.x - inward)
+        if self._edge_was_desktop and self.mode == "roam_all":
+            target_y = self._clamp_y(self._edge_return_y)
+        else:
+            target_y = self._floor_y_for_x(self.x)
+        speed = DESKTOP_WALK_SPEED if on_desktop else TASKBAR_WALK_SPEED
+        self._start_linear_move(phase, "walk", target_x, target_y, speed)
+
+    def _start_scratch_edge(self, on_desktop: bool = False) -> None:
+        if self.mode == "taskbar_only":
+            on_desktop = False
+        self._edge_side = self._pick_edge_side()
+        self._edge_was_desktop = on_desktop
+        edge_x = 0.0 if self._edge_side == "left" else float(self._max_x())
+        if not on_desktop:
+            self._settle_on_floor()
+        self._edge_return_y = target_y = self.y
+        if abs(self.x - edge_x) <= 4.0:
+            self.x = edge_x
+            self._enter_scratch_edge_pose()
+            return
+        speed = DESKTOP_WALK_SPEED if on_desktop else TASKBAR_WALK_SPEED
+        self._start_linear_move("scratch_edge_approach", "walk", edge_x, target_y, speed)
+
+    def _enter_scratch_edge_pose(self) -> None:
+        self._edge_side = "left" if self.x <= self._max_x() * 0.5 else "right"
+        self.facing = "left" if self._edge_side == "left" else "right"
+        self._auto_phase = "scratch_edge"
+        self._phase_duration = self._rng.uniform(1.4, 2.0)
+        self._phase_timer = self._phase_duration
+        self._set_anim("scratch_edge")
+        self._set_bubble("Arranha, arranha~", 1.6)
+        self._emit_particles(  # gouges stay where the claws hit the wall
+            (
+                ("swish", 0.88, 0.46, 0.0, 0.0, 1.10, None),
+                ("swish", 0.86, 0.66, 0.0, 0.0, 1.35, None),
+            )
+        )
+
+    def _enter_play_yarn(self, on_desktop: bool = False) -> None:
+        if self.mode == "taskbar_only":
+            on_desktop = False
+        if not on_desktop:
+            self._settle_on_floor()
+        phase = "desktop_play_yarn" if on_desktop else "taskbar_play_yarn"
+        self._enter_pose(
+            phase,
+            "play_yarn",
+            self._rng.uniform(1.6, 2.3),
+            bubble="Novelo!",
+        )
+        self._emit_particles(
+            (
+                ("sparkle", 0.34, 0.62, -6.0, -9.0, 1.10, None),
+                ("heart", 0.92, 0.62, 5.5, -9.5, 1.25, None),
+            )
+        )
+
+    def _enter_chase_butterfly(self, on_desktop: bool = False) -> None:
+        if self.mode == "taskbar_only":
+            on_desktop = False
+        if not on_desktop:
+            self._settle_on_floor()
+        phase = "desktop_chase_butterfly" if on_desktop else "taskbar_chase_butterfly"
+        self._enter_pose(
+            phase,
+            "chase_butterfly",
+            self._rng.uniform(1.5, 2.2),
+            bubble="Pega!",
+        )
+        self._emit_particles(
+            (
+                ("sparkle", 0.34, 0.54, -6.5, -10.0, 1.05, None),
+                ("sparkle", 0.90, 0.64, 6.5, -10.5, 1.15, None),
+            )
+        )
+
+    def _enter_loaf_knead(self, on_desktop: bool = False) -> None:
+        if self.mode == "taskbar_only":
+            on_desktop = False
+        if not on_desktop:
+            self._settle_on_floor()
+        phase = "desktop_loaf_knead" if on_desktop else "taskbar_loaf_knead"
+        self._enter_pose(
+            phase,
+            "loaf_knead",
+            self._rng.uniform(1.7, 2.5),
+            bubble="Pãozinho~",
+        )
+        self._emit_particles(_KNEAD_HEARTS)
+
+    def _start_jump_to_desktop(self) -> None:
+        left, right = self._work_x_bounds()
+        top, bottom = self._desktop_y_bounds()
+        tx = self._rng.uniform(left + 20.0, max(left + 20.0, right - 20.0))
+        ty = self._rng.uniform(top, bottom)
+        self._move_start_x = self.x
+        self._move_start_y = self.y
+        self._move_target_x = self._clamp_x(tx)
+        self._move_target_y = self._clamp_y(ty)
+        self._jump_plan = _plan_jump(self.y, self._move_target_y, self._rng.uniform(30.0, 60.0))
+        self._on_icon_perch = False
+        self._face_for_dx(self._move_target_x - self._move_start_x)
+        self._auto_phase = "jump_to_desktop"
+        self._phase_duration = _jump_total_sec(self._jump_plan)
+        self._phase_timer = self._phase_duration
+        self._desktop_steps_left = self._rng.randint(4, 6)
+        self._set_anim("jump")
+
+    def _start_jump_to_taskbar(self) -> None:
+        if self.mode == "taskbar_only":
+            self._start_fall()
+            return
+        left, right = self._work_x_bounds()
+        tx = self._clamp_x(max(left, min(right, self.x + self._rng.uniform(-160.0, 160.0))))
+        ty = self._floor_y_for_x(tx)
+        self._move_start_x = self.x
+        self._move_start_y = self.y
+        self._move_target_x = tx
+        self._move_target_y = ty
+        self._jump_plan = _plan_jump(self.y, ty, 30.0)
+        self._face_for_dx(self._move_target_x - self._move_start_x)
+        self._auto_phase = "jump_to_taskbar"
+        self._phase_duration = _jump_total_sec(self._jump_plan)
+        self._phase_timer = self._phase_duration
+        self._set_anim("jump")
+
+    def _pick_desktop_target(self, max_dist: float | None = None) -> tuple[float, float]:
+        left, right = self._work_x_bounds()
+        top, bottom = self._desktop_y_bounds()
+        tx = self._clamp_x(self._rng.uniform(left, right))
+        ty = self._clamp_y(self._rng.uniform(top, bottom))
+        dx = tx - self.x
+        dy = ty - self.y
+        dist = math.hypot(dx, dy)
+        if dist < 48.0:
+            tx = right if self.x < (left + right) * 0.5 else left
+            dx = tx - self.x
+            dy = ty - self.y
+            dist = math.hypot(dx, dy)
+        if max_dist is not None and dist > max_dist and dist > 0.0:
+            scale = max_dist / dist
+            tx = self._clamp_x(self.x + dx * scale)
+            ty = self._clamp_y(self.y + dy * scale)
+        return tx, ty
+
+    def _pick_next_desktop_phase(self) -> None:
+        if self.stationary:
+            self._enter_stationary_pose(initial=True)
+            return
+        if self.mode == "taskbar_only" or self._desktop_steps_left <= 0:
+            self._start_jump_to_taskbar()
+            return
+
+        self._desktop_steps_left -= 1
+        action = self._desktop_action_bag.next()
+
+        if action == "desktop_walk":
+            tx, ty = self._pick_desktop_target()
+            self._start_linear_move("desktop_walk", "walk", tx, ty, DESKTOP_WALK_SPEED)
+        elif action == "desktop_trot":
+            tx, ty = self._pick_desktop_target(max_dist=MAX_TROT_DISTANCE)
+            self._start_linear_move("desktop_trot", "trot_run", tx, ty, TROT_RUN_SPEED)
+        elif action == "desktop_climb":
+            self._edge_side = "left" if self.x < self.metrics.screen_w * 0.5 else "right"
+            edge_x = 0.0 if self._edge_side == "left" else float(self._max_x())
+            self._start_linear_move("desktop_climb_approach", "walk", edge_x, self.y, DESKTOP_WALK_SPEED)
+        elif action == "edge_peek":
+            self._start_edge_peek(on_desktop=True)
+        elif action == "edge_react":
+            self._start_edge_react(on_desktop=True)
+        elif action == "scratch_edge":
+            self._start_scratch_edge(on_desktop=True)
+        elif action == "play_yarn":
+            self._enter_play_yarn(on_desktop=True)
+        elif action == "chase_butterfly":
+            self._enter_chase_butterfly(on_desktop=True)
+        elif action == "loaf_knead":
+            self._enter_loaf_knead(on_desktop=True)
+        else:
+            self._enter_pose(
+                phase="desktop_sit",
+                anim="idle_look_around",
+                duration=self._rng.uniform(1.1, 1.7),
+            )
+
+    def _enter_desktop_climb(self) -> None:
+        top, bottom = self._desktop_y_bounds()
+        self.facing = self._edge_side
+        self._move_start_y = self.y
+        self._climb_target_y = self._clamp_y(self._rng.uniform(top, bottom))
+        self._auto_phase = "desktop_climb"
+        self._phase_duration = max(0.7, abs(self._climb_target_y - self.y) / CLIMB_SPEED)
+        self._phase_timer = self._phase_duration
+        self._set_anim("climb_edge")
+
+    def _pick_taskbar_idle_or_action(self) -> None:
+        if self.stationary:
+            self._enter_stationary_pose()
+            return
+
+        if self._rng.random() < 0.55:
+            action = self._taskbar_action_bag.next()
+            if action == "jump_to_desktop" and self.mode != "roam_all":
+                action = self._taskbar_action_bag.next()
+            if action == "jump_to_desktop" and self.mode == "roam_all":
+                self._start_jump_to_desktop()
+                return
+            if action == "edge_peek":
+                self._start_edge_peek(on_desktop=False)
+                return
+            if action == "corner_stretch":
+                self._start_corner_stretch()
+                return
+            if action == "edge_react":
+                self._start_edge_react(on_desktop=False)
+                return
+            if action == "scratch_edge":
+                self._start_scratch_edge(on_desktop=False)
+                return
+            if action == "play_yarn":
+                self._enter_play_yarn(on_desktop=False)
+                return
+            if action == "chase_butterfly":
+                self._enter_chase_butterfly(on_desktop=False)
+                return
+            self._start_taskbar_walk()
+            return
+
+        idle_choice = self._taskbar_idle_bag.next()
+        if idle_choice == "taskbar_sit":
+            self._enter_taskbar_sit()
+        elif idle_choice == "idle_look_around":
+            self._enter_pose(
+                "idle_look_around",
+                "idle_look_around",
+                self._rng.uniform(1.2, 1.9),
+            )
+        elif idle_choice == "taskbar_rest":
+            self._enter_pose(
+                "taskbar_rest",
+                "taskbar_rest",
+                self._rng.uniform(1.6, 2.5),
+                bubble="Aconchego~",
+            )
+        elif idle_choice == "taskbar_groom":
+            self._enter_pose(
+                "taskbar_groom",
+                "groom",
+                self._rng.uniform(1.4, 2.2),
+            )
+        elif idle_choice == "taskbar_loaf_knead":
+            self._enter_loaf_knead(on_desktop=False)
+        else:
+            self._enter_pose(
+                "taskbar_sleep",
+                "sleep",
+                self._rng.uniform(2.0, 3.0),
+            )
+
+    def _advance_autonomous_phase(self) -> None:
+        if self.stationary:
+            self._enter_stationary_pose()
+            return
+
+        if self._auto_phase in (
+            "taskbar_sit",
+            "idle_look_around",
+            "taskbar_rest",
+            "taskbar_groom",
+            "taskbar_loaf_knead",
+            "taskbar_sleep",
+        ):
+            self._pick_taskbar_idle_or_action()
+        elif self._auto_phase == "taskbar_walk":
+            if self.x <= 6.0 or self.x >= self._max_x() - 6.0:
+                self._enter_corner_stretch_pose()
+            elif self.x <= 18.0 or self.x >= self._max_x() - 18.0:
+                self._edge_was_desktop = False
+                self._edge_return_y = self.y
+                self._enter_edge_react_pose()
+            elif self.mode == "roam_all" and self._rng.random() < 0.45:
+                self._start_jump_to_desktop()
+            else:
+                self._enter_taskbar_sit()
+        elif self._auto_phase in ("taskbar_play_yarn", "taskbar_chase_butterfly"):
+            self._enter_taskbar_sit()
+        elif self._auto_phase == "edge_peek_approach":
+            self._enter_edge_peek_pose()
+        elif self._auto_phase == "edge_peek":
+            self._walk_back_inward("edge_peek_return", self._edge_was_desktop)
+        elif self._auto_phase == "edge_peek_return":
+            if self._edge_was_desktop and self.mode == "roam_all":
+                self._enter_pose("desktop_sit", "idle_sit", self._rng.uniform(0.9, 1.4))
+            else:
+                self._enter_taskbar_sit()
+        elif self._auto_phase == "corner_approach":
+            self._enter_corner_stretch_pose()
+        elif self._auto_phase == "corner_stretch":
+            self._walk_back_inward("edge_peek_return", False)
+        elif self._auto_phase == "edge_react_approach":
+            self._enter_edge_react_pose()
+        elif self._auto_phase == "edge_react":
+            self.facing = "right" if self._edge_side == "left" else "left"
+            self._walk_back_inward("edge_react_return", self._edge_was_desktop)
+        elif self._auto_phase == "edge_react_return":
+            if self._edge_was_desktop and self.mode == "roam_all":
+                self._pick_next_desktop_phase()
+            else:
+                self._enter_taskbar_sit()
+        elif self._auto_phase == "scratch_edge_approach":
+            self._enter_scratch_edge_pose()
+        elif self._auto_phase == "scratch_edge":
+            self._walk_back_inward("scratch_edge_return", self._edge_was_desktop)
+        elif self._auto_phase == "scratch_edge_return":
+            if self._edge_was_desktop and self.mode == "roam_all":
+                self._pick_next_desktop_phase()
+            else:
+                self._enter_taskbar_sit()
+        elif self._auto_phase == "jump_to_desktop":
+            self.x = self._move_target_x
+            self.y = self._move_target_y
+            self._pick_next_desktop_phase()
+        elif self._auto_phase == "desktop_climb_approach":
+            self._enter_desktop_climb()
+        elif self._auto_phase in ("desktop_walk", "desktop_trot"):
+            if self.x <= 18.0 or self.x >= self._max_x() - 18.0:
+                self._edge_was_desktop = True
+                self._edge_return_y = self.y
+                self._enter_edge_react_pose()
+            else:
+                self._pick_next_desktop_phase()
+        elif self._auto_phase in (
+            "desktop_climb",
+            "desktop_sit",
+            "desktop_play_yarn",
+            "desktop_chase_butterfly",
+            "desktop_loaf_knead",
+        ):
+            self._pick_next_desktop_phase()
+        elif self._auto_phase == "jump_to_taskbar":
+            self.x = self._move_target_x
+            self.y = self._move_target_y
+            self._settle_on_floor()
+            if self._rng.random() < 0.45:
+                self._enter_pose(
+                    "taskbar_rest",
+                    "taskbar_rest",
+                    self._rng.uniform(1.8, 2.6),
+                    bubble="Aconchego~",
+                )
+            else:
+                self._enter_taskbar_sit()
+
+    def _step_autonomous(self, dt: float) -> None:
+        if self._phase_timer <= 0.0:
+            self._advance_autonomous_phase()
+
+        self._phase_timer -= dt
+        linear_progress = 1.0 - max(0.0, self._phase_timer) / max(0.001, self._phase_duration)
+
+        if self.stationary:
+            if self.anim == "sleep":
+                self._sleep_zzz_timer -= dt
+                if self._sleep_zzz_timer <= 0.0:
+                    self._sleep_zzz_timer = 1.6
+                    self._spawn_zzz()
+            return
+
+        prev_x = self.x
+
+        if self._auto_phase in _LINEAR_MOVE_PHASES:
+            eased = _ease_cubic_trapezoid(linear_progress)
+            self.x = self._move_start_x + (self._move_target_x - self._move_start_x) * eased
+            self.gait = (eased * self._gait_total, self._gait_total)
+            if self._edge_was_desktop or self._auto_phase in ("desktop_walk", "desktop_trot"):
+                self.y = self._move_start_y + (self._move_target_y - self._move_start_y) * eased
+        elif self._auto_phase == "desktop_climb":
+            eased = _ease_cubic_trapezoid(linear_progress)
+            self.y = self._move_start_y + (self._climb_target_y - self._move_start_y) * eased
+        elif self._auto_phase in ("jump_to_desktop", "jump_to_taskbar"):
+            u, self.y, self._jump_frame = _jump_sample(linear_progress * self._phase_duration, self._jump_plan)
+            self.x = _lerp(self._move_start_x, self._move_target_x, u)
+        elif self._auto_phase == "taskbar_sleep":
+            self._sleep_zzz_timer -= dt
+            if self._sleep_zzz_timer <= 0.0:
+                self._sleep_zzz_timer = 1.6
+                self._spawn_zzz()
+
+        if self._auto_phase in _HORIZONTAL_LOCOMOTION_PHASES and abs(self.x - prev_x) > 0.05:
+            self.facing = "right" if self.x > prev_x else "left"
+
+    def _update_particles(self, dt: float, hold: bool = False) -> None:
+        alive: list[Particle] = []
+        for p in self.particles:
+            if hold and p.life == p.max_life:  # waits, still invisible, for the pose it belongs to
+                alive.append(p)
+                continue
+            p.life -= dt
+            if p.life > 0.0:
+                p.x += p.vx * dt
+                p.y += p.vy * dt
+                alive.append(p)
+        self.particles = alive
+
+    def _advance_frame(self, dt: float) -> None:
+        if self.anim == "jump" and self._jump_frame is not None:
+            self.frame_idx = self._jump_frame
+            return
+        count = ANIM_FRAME_COUNTS[self.anim]
+        if self.anim in GAITS:  # gaits advance with the ground covered, so planted paws never skate
+            self.frame_idx = int(self.gait[0]) % count
+            return
+        self._anim_time += dt
+        idx = int(self._anim_time * MASTER_FPS + 0.5)  # nearest frame, so timing jitter cannot repeat or skip one
+        self.frame_idx = min(idx, count - 1) if self.anim in _ONE_SHOT_ANIMS else idx % count
+
+    def tick(
+        self,
+        dt: float,
+        hold: bool = False,
+    ) -> CatRenderState:
+        """Advance simulation by ``dt`` seconds and return the next render snapshot.
+
+        ``hold`` freezes everything but the icons while transitions.py takes the cat to its next pose.
+        """
+        dt = max(0.0, min(float(dt), 0.25))
+        self._hover_cooldown = max(0.0, self._hover_cooldown - dt)
+
+        self._update_particles(dt, hold)
+        self._held = hold
+        if hold:
+            self._anim_time, self.frame_idx = 0.0, 0  # it starts once the pose is reached
+            self._follow_floor()
+            self._clamp_pos()
+            return self._snapshot()
+
+        if self._bubble_timer > 0.0:
+            self._bubble_timer -= dt
+            if self._bubble_timer <= 0.0:
+                self.bubble_text = None
+
+        if self._dragging:
+            self._set_anim("dragged")
+        elif self._override_kind == "taskbar_hop":
+            self._override_timer -= dt
+            hop_u, hop_y, self._jump_frame = _jump_sample(self._hop_duration - self._override_timer, self._jump_plan)
+            self.x = _lerp(self._hop_start_x, self._hop_target_x, hop_u)
+            self.y = self._clamp_y(hop_y)
+            if self._override_timer <= 0.0:
+                self.x = self._hop_target_x
+                self.y = self._clamp_y(self._hop_target_y)
+                self._override_kind = None
+                self._override_timer = 0.0
+                if self.stationary:
+                    self._enter_stationary_pose(initial=True)
+                elif self._auto_phase in ("desktop_walk", "desktop_trot", "jump_to_desktop", "jump_to_taskbar"):
+                    self._enter_taskbar_sit(duration=0.8)
+                elif self._auto_phase in _LINEAR_MOVE_PHASES and abs(self._move_target_x - self.x) > 4.0:
+                    # Carry on walking from where the leap landed, at the same speed as before.
+                    speed = abs(self._move_target_x - self._move_start_x) / max(0.001, self._phase_duration)
+                    self._start_linear_move(self._auto_phase, self._hop_resume_anim, self._move_target_x, self.y, speed)
+                elif self._auto_phase in _LINEAR_MOVE_PHASES:
+                    self._phase_timer = 0.0  # leap reached the walk's end
+                else:
+                    self._set_anim(self._hop_resume_anim)
+        elif self._override_kind == "fall":
+            if self.stationary:
+                self._override_kind = None
+                self._fall_vy = 0.0
+                self._enter_stationary_pose(initial=True)
+            else:
+                ledge = self._floor_y_for_x(self.x)
+                if self._land_left > 0.0:
+                    # Cushioned landing before sitting down
+                    self.y = ledge
+                    self._land_left -= dt
+                    self._jump_frame = _jump_frame_at(_lerp(8.0, self._land_phase, max(0.0, self._land_left) / JUMP_LAND_SEC))
+                    if self._land_left <= 0.0:
+                        self._override_kind = None
+                        self._on_icon_perch = self._icon_zone_overlap_top(self.x) is not None
+                        self._enter_taskbar_sit(duration=1.3)
+                else:
+                    self._fall_vy = min(980.0, self._fall_vy + JUMP_GRAVITY * dt)
+                    self.y += self._fall_vy * dt
+                    self._land_phase = 4.5 + self._fall_vy / 980.0  # nose-down as it speeds up
+                    self._jump_frame = _jump_frame_at(self._land_phase)
+                    if self.y >= ledge:
+                        self.y = ledge
+                        self._fall_vy = 0.0
+                        self._land_left = JUMP_LAND_SEC
+        elif self._override_kind in ("hover", "click"):
+            if self._override_kind == "click" and self.anim == "click_happy_hop":
+                elapsed = max(0.0, self._hop_duration - self._override_timer)
+                progress = min(1.0, elapsed / max(0.01, self._hop_duration))
+                self.y = self._clamp_y(
+                    self._hop_base_y - abs(math.sin(progress * math.pi * 2.0)) * 28.0
+                )
+            self._override_timer -= dt
+            if self._override_timer <= 0.0:
+                if self._override_kind == "click" and self.anim == "click_happy_hop":
+                    self.y = self._clamp_y(self._hop_base_y)
+                self._override_kind = None
+                if self.stationary:
+                    self._enter_stationary_pose(initial=True)
+                elif self.mode == "taskbar_only":
+                    self._edge_was_desktop = False
+                    ledge_here = self._floor_y_for_x(self.x)
+                    if self.y < ledge_here - 3.0:
+                        self._start_fall()
+                    else:
+                        self._enter_taskbar_sit(duration=1.2)
+                elif self._is_on_ledge():
+                    self._enter_taskbar_sit(duration=1.2)
+                else:
+                    self._desktop_steps_left = max(1, self._desktop_steps_left)
+                    self._pick_next_desktop_phase()
+        else:
+            if self.mode == "taskbar_only" and not self.stationary:
+                self._edge_was_desktop = False
+                ledge_here = self._floor_y_for_x(self.x)
+                if self.y < ledge_here - 3.0 and not self._on_icon_perch:
+                    self._start_fall()
+                elif (
+                    self._auto_phase.startswith("desktop_")
+                    or self._auto_phase == "jump_to_desktop"
+                ):
+                    self.y = ledge_here
+                    self._on_icon_perch = self._icon_zone_overlap_top(self.x) is not None
+                    self._enter_taskbar_sit(duration=1.1)
+                else:
+                    self._step_autonomous(dt)
+            else:
+                self._step_autonomous(dt)
+
+        self._follow_floor()
+        self._clamp_pos()
+        self._advance_frame(dt)
+
+        return self._snapshot()
+
+    def _follow_floor(self) -> None:
+        """Hop onto the taskbar icons when they show up underfoot, and back down when they go or the cat leaves them."""
+        if (
+            not self._dragging
+            and self._override_kind is None
+            and not self._edge_was_desktop
+            and not self._auto_phase.startswith("desktop_")
+            and self._auto_phase not in ("jump_to_desktop", "jump_to_taskbar")
+        ):
+            over_icons = self._icon_zone_overlap_top(self.x) is not None
+            desired_y = self._floor_y_for_x(self.x)
+            near_floor = abs(self.y - self._ledge_y()) <= 14.0
+            if over_icons and (near_floor or self._on_icon_perch) and self.y > desired_y + 6.0:
+                self._start_taskbar_hop(desired_y, going_up=True)
+            elif self._on_icon_perch and self.y < desired_y - 6.0:
+                # Left the zone, or stepped onto a lower one (mini player -> tray): hop down.
+                self._start_taskbar_hop(desired_y, going_up=over_icons)
+            elif over_icons and self._on_icon_perch and abs(self.y - desired_y) <= 6.0:
+                self.y = desired_y
+
+    def _snapshot(self) -> CatRenderState:
+        return CatRenderState(
+            x=int(round(self.x)),
+            y=int(round(self.y)),
+            anim=self.anim,
+            facing=self.facing,
+            frame_idx=self.frame_idx,
+            particles=list(self.particles),
+            bubble_text=self.bubble_text,
+            mode=self.mode,
+            stationary=self.stationary,
+            summoned=self.summoned,
+        )

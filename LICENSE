@@ -1,0 +1,17 @@
+GatoMatz
+Copyright (c) 2026 matheusvicente-dev. Todos os direitos reservados.
+
+Você PODE, de graça:
+- baixar, instalar e usar o GatoMatz;
+- ler o código para estudar;
+- compartilhar o link ou cópias sem alteração, com crédito ao autor.
+
+Você NÃO PODE, sem autorização do autor:
+- vender ou usar o GatoMatz, o gato 3D ou as imagens em produto pago;
+- publicar versões modificadas do programa, do gato 3D ou das imagens.
+
+O programa é fornecido "como está", sem garantia de qualquer tipo. O autor não
+responde por danos causados pelo uso.
+
+O GatoMatz.exe inclui Python (licença PSF), Tcl/Tk (BSD) e Pillow (MIT-CMU), e
+foi empacotado com PyInstaller. Cada um deles mantém a própria licença.

@@ -1,0 +1,7 @@
+__pycache__/
+# o programa pronto vai nas Releases do GitHub
+*.exe
+# quadros do Blender (280 MB): dá para gerar de novo com estudio-3d/cat3d.py
+estudio-3d/renders/
+# cópias de segurança e imagens antigas, só neste computador
+arquivo/

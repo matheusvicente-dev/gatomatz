@@ -1180,6 +1180,9 @@ def render_poses(parts: dict, jobs: list[tuple[str, dict]]) -> None:
     else:
         jobs = [(p, pose, None) for p, pose in jobs]
 
+    for ob in parts.get("fur", []):
+        ob.hide_viewport = True  # still renders; spares a second fur evaluation per frame for a viewport nobody sees
+
     for path, pose, view in jobs:
         if view is not None:
             place_camera(view)

@@ -20,13 +20,14 @@ _HOME: dict[str, str] = {
     **dict.fromkeys(("sleep", "taskbar_rest", "click_belly_roll"), LIE),
     **dict.fromkeys(
         (
-            "walk", "trot_run", "climb_edge", "jump", "dragged", "edge_peek", "corner_stretch",
+            "walk", "trot_run", "climb_edge", "jump", "dragged", "drag_lift", "edge_peek", "corner_stretch",
             "edge_react", "scratch_edge", "play_yarn", "hover_stretch", "click_happy_hop",
         ),
         STAND,
     ),
 }
 _STILL = frozenset({"idle_sit", "taskbar_rest"})  # never far from their rest pose, so they can be left at any frame
+_HELD = frozenset({"drag_lift", "dragged"})  # one pose axis the brain moves along with the cursor
 CUT_FADE_SEC = 0.12
 SEAM_FADE_SEC = 0.025  # between nearly equal poses: both nose-on halves of a turn, or any two moments of dangling
 _HURRY = 1.6  # speed-up when the user is waiting for an answer to a click or hover
@@ -66,7 +67,7 @@ class Transitions:
         if self._clips and not self.brain.reacting:
             state.bubble_text = None  # it belongs to the action the cat is still on its way to
         shown, idx, side = self._shown
-        let_go = shown == "dragged" and frame[0] in ("dragged_out", "dragged_in")
+        let_go = shown == "dragged" and frame[0] == "dragged_out"
         if shown == "dragged_out":
             shown, idx = "jump", 88  # where that clip ends
         landed_early = shown == frame[0] == "jump" and abs(frame[1] - idx) > max(8.0, 2.2 * dt * MASTER_FPS)
@@ -106,12 +107,12 @@ class Transitions:
         anim, facing, airborne = goal
 
         if airborne:  # grabbed or falling: the body answers at once
+            if old_anim in _HELD and anim in _HELD:
+                return
             self._clips.clear()
             self._pos = 0.5
-            self._cut = True
-            if anim == "dragged":
-                self._clips.append(_Clip(_clip_frames("dragged_in", facing), STAND, facing, "enter"))
-            elif old_anim == "dragged":
+            self._cut = True  # grabbed: dissolves into drag_lift wherever the lift is
+            if old_anim == "dragged":
                 self._clips.append(_Clip(_clip_frames("dragged_out", facing), STAND, facing))
             return
 
@@ -164,12 +165,13 @@ class Transitions:
             frames = _clip_frames(shown, side)[idx + 1 :]
         elif anim == "jump" and idx >= ANIM_FRAME_COUNTS[anim] - 8:
             return
+        elif anim in _HELD:  # set down: the lift played back from where it is, two frames a tick like brain.LIFT_SEC
+            self._cut = shown != "drag_lift"  # legs still trailing on the "dragged" axis
+            start = idx if shown == "drag_lift" else ANIM_FRAME_COUNTS["drag_lift"] - 1
+            frames = _clip_frames("drag_lift", side)[start::-2]
         elif anim in GAITS or anim in _STILL or f"{anim}_in" not in TRANSITION_FRAME_COUNTS:
             self._cut = True
             return
-        elif anim == "dragged":  # put down gently
-            self._cut = True
-            frames = _clip_frames("dragged_in", side, backwards=True)
         else:
             loop = _clip_frames(anim, side)
             rest = loop[idx + 1 :] if idx > 8 else loop[:idx][::-1]  # a loop that has just restarted steps back

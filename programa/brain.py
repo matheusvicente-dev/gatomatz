@@ -6,7 +6,14 @@ from dataclasses import dataclass
 import math
 import random
 
-from sprites import ANIM_FRAME_COUNTS, FLOOR_Y_RATIO, MASTER_FPS, TRANSITION_FRAME_COUNTS
+from sprites import (
+    ANIM_FRAME_COUNTS,
+    DRAG_LIFT_PIVOTS,
+    FLOOR_Y_RATIO,
+    HANG_CENTRE_OF_MASS,
+    MASTER_FPS,
+    TRANSITION_FRAME_COUNTS,
+)
 from win_screen import ScreenMetrics
 
 HOVER_INTERACTIONS: tuple[str, ...] = (
@@ -154,6 +161,14 @@ JUMP_GRAVITY = 2400.0  # px/s^2: one gravity for every jump keeps hops and big l
 JUMP_CROUCH_SEC = 0.12  # coiled crouch before take-off (jump phase 0-1)
 JUMP_LAND_SEC = 0.24  # cushioned landing + settle (jump phase 6-8)
 
+LIFT_SEC = 0.17  # fastest lift from standing to hanging (and back): quick, yet no drag_lift pose is skipped
+HANG_FADE_SEC = 0.1  # swing and leg lag ease in once hanging, and out before the paws reach for the floor
+SWING_MAX = math.radians(35.0)
+SWING_DAMPING = 1.5  # 1/s: a few swings, then still
+LEG_SPRING, LEG_DAMPING = 200.0, 14.0  # legs and tail follow the body faster than it swings, so they trail it
+LEG_LAG_GAIN = 3.0  # radians of trailing -> "dragged" lag axis
+TILT_SETTLE_DEG_PER_SEC = 35.0 / 0.15  # once let go, the body rights itself within 0.15 s
+
 
 def _plan_jump(y0: float, y1: float, clear: float) -> tuple[float, float, float, float, float]:
     """Ballistic jump from y0 to y1 whose apex clears the higher end by ``clear`` px.
@@ -231,6 +246,8 @@ class CatRenderState:
     stationary: bool = False
     summoned: bool = False
     dissolve: float = 0.0  # seconds of cross-fade, when this frame does not follow from the previous one
+    tilt_deg: float = 0.0  # counter-clockwise on screen, around ``pivot``
+    pivot: tuple[float, float] = (0.0, 0.0)  # sprite px, already mirrored for facing left
 
 
 class _ShuffledBag:
@@ -327,8 +344,16 @@ class CatBrain:
         self._last_hover_kind: str = HOVER_INTERACTIONS[0]
 
         self._dragging = False
-        self._drag_offset_x = 0.0
-        self._drag_offset_y = 0.0
+        self._cursor = (0.0, 0.0)
+        self._grab = (0.0, 0.0)  # cursor minus scruff when grabbed; shrinks away as the cat is lifted
+        self.lift = 0.0  # drag_lift progress shown: 0 standing, 1 hanging by the scruff
+        self._hang = 0.0  # how much swing and leg lag show: 0 whenever a paw may touch the floor
+        self._scruff_at = (0.0, 0.0)  # on screen, last tick
+        self._bob, self._bob_v = (0.0, 0.0), (0.0, 0.0)  # pendulum mass under the scruff
+        self._swing_angle = 0.0
+        self._legs, self._legs_v = 0.0, 0.0  # angle the legs and tail point at
+        self.tilt = 0.0
+        self.pivot = (0.0, 0.0)
         self._fall_vy = 0.0
 
         # Active temporary interaction or fall/taskbar-hop state
@@ -674,25 +699,99 @@ class CatBrain:
         return chosen
 
     def on_drag_start(self, mouse_x: int, mouse_y: int) -> None:
-        """Begin dragging the cat and switch to the 'dragged' pose."""
+        """Take the cat by the scruff: from standing (drag_lift frame 0), whatever it was doing."""
         self._dragging = True
         self._fall_vy = 0.0
         self._override_kind = None
         self._override_timer = 0.0
         self.bubble_text = None
         self._bubble_timer = 0.0
-        self._drag_offset_x = float(mouse_x) - self.x
-        self._drag_offset_y = float(mouse_y) - self.y
-        self._set_anim("dragged")
+        self.lift = self._hang = 0.0
+        self._cursor = (float(mouse_x), float(mouse_y))
+        sx, sy = self._scruff(0.0)
+        self._grab = (mouse_x - self.x - sx, mouse_y - self.y - sy)
+        self._scruff_at = (self.x + sx, self.y + sy)
+        self._set_anim("drag_lift")
 
     def on_drag_move(self, x: int, y: int) -> None:
-        """Move the dragged cat with the pointer while staying strictly inside screen bounds."""
+        """The cat follows the pointer on the next tick (_hold_up)."""
         if not self._dragging:
             self.on_drag_start(x, y)
+        self._cursor = (float(x), float(y))
+
+    def _scruff(self, lift: float) -> tuple[float, float]:
+        """Scruff in sprite px at drag_lift progress ``lift``, mirrored facing left."""
+        f = lift * (len(DRAG_LIFT_PIVOTS) - 1)
+        i = min(int(f), len(DRAG_LIFT_PIVOTS) - 2)
+        (x0, y0), (x1, y1) = DRAG_LIFT_PIVOTS[i : i + 2]
+        x = _lerp(x0, x1, f - i)
+        return self.sprite_w * (x if self.facing == "right" else 1.0 - x), self.sprite_h * _lerp(y0, y1, f - i)
+
+    def _grip(self, lift: float) -> tuple[float, float]:
+        """Sprite px under the cursor: the scruff plus what is left of the grab offset, gone once hanging."""
+        sx, sy = self._scruff(lift)
+        return sx + self._grab[0] * (1.0 - lift), sy + self._grab[1] * (1.0 - lift)
+
+    def _lift_target(self, below: float) -> float:
+        """Lift that holds the cursor ``below`` px under the top of a sprite standing on the floor; 1 if above it."""
+        n = len(DRAG_LIFT_PIVOTS) - 1
+        held = [self._grip(i / n)[1] for i in range(n + 1)]
+        for i in range(n):
+            if held[i + 1] <= below:
+                return (i + max(0.0, min(1.0, (held[i] - below) / max(1e-9, held[i] - held[i + 1])))) / n
+        return 1.0
+
+    def _hold_up(self, dt: float) -> None:
+        """Lifted by the cursor: the sprite stays on the floor until the paws leave it, then hangs and swings."""
+        mx, my = self._cursor
+        floor = self._floor_y_for_x(mx - self._grip(self.lift)[0])
+        target = self._lift_target(my - floor)
+        hanging = self.lift >= 1.0 and target >= 1.0
+        self._hang = max(0.0, min(1.0, self._hang + (dt if hanging else -dt) / HANG_FADE_SEC))
+        if self._hang > 0.0:
+            target = 1.0  # the legs come back to the plain hang (drag_lift's last frame) before the paws reach down
+        self.lift += max(-dt / LIFT_SEC, min(dt / LIFT_SEC, target - self.lift))
+        hx, hy = self._grip(self.lift)
+        self.x = self._clamp_x(mx - hx)
+        self.y = self._clamp_y(min(floor, my - hy))
+        self.pivot = self._scruff(self.lift)
+        self._swing(dt, (self.x + self.pivot[0], self.y + self.pivot[1]))
+        self.tilt = math.degrees(self._swing_angle) * self._hang
+
+        if self.lift < 1.0:
+            self._set_anim("drag_lift")
+            self.frame_idx = round(self.lift * (ANIM_FRAME_COUNTS["drag_lift"] - 1))
             return
-        self.x = self._clamp_x(float(x) - self._drag_offset_x)
-        self.y = self._clamp_y(float(y) - self._drag_offset_y)
         self._set_anim("dragged")
+        self._anim_time += dt
+        sway = 0.03 * math.sin(2.1 * self._anim_time)  # a held cat never freezes
+        lag = max(-1.0, min(1.0, (self._legs - self._swing_angle + sway) * LEG_LAG_GAIN * self._hang))
+        mid = ANIM_FRAME_COUNTS["dragged"] // 2
+        self.frame_idx = round(mid + mid * (lag if self.facing == "right" else -lag))
+
+    def _swing(self, dt: float, scruff: tuple[float, float]) -> None:
+        """Body as a pendulum under the scruff (position-based, so cursor jerks cannot blow it up); legs trail it."""
+        (ax, ay), (px, py) = self._scruff_at, scruff
+        self._scruff_at = scruff
+        (hx, hy), (cx, cy) = DRAG_LIFT_PIVOTS[-1], HANG_CENTRE_OF_MASS
+        # A body hanging from one end swings like a point mass 4/3 as far as its centre of mass (uniform rod).
+        length = 4.0 / 3.0 * math.hypot((cx - hx) * self.sprite_w, (cy - hy) * self.sprite_h)
+        if self._hang <= 0.0:  # a paw may be on the floor: hangs straight and still
+            self._bob, self._bob_v, self._legs, self._legs_v = (px, py + length), (0.0, 0.0), 0.0, 0.0
+            self._swing_angle = 0.0
+            return
+        steps = math.ceil(dt * 240.0)  # short steps keep long frames stable too
+        for k in range(1, steps + 1):
+            h = dt / steps
+            qx, qy = ax + (px - ax) * k / steps, ay + (py - ay) * k / steps
+            (bx, by), (vx, vy) = self._bob, self._bob_v
+            angle = math.atan2(bx + vx * h - qx, by + (vy + JUMP_GRAVITY * h) * h - qy)
+            self._swing_angle = angle = max(-SWING_MAX, min(SWING_MAX, angle))
+            nx, ny = qx + length * math.sin(angle), qy + length * math.cos(angle)
+            keep = 1.0 - SWING_DAMPING * h
+            self._bob, self._bob_v = (nx, ny), ((nx - bx) / h * keep, (ny - by) / h * keep)
+            self._legs_v += (LEG_SPRING * (angle - self._legs) - LEG_DAMPING * self._legs_v) * h
+            self._legs += self._legs_v * h
 
     def _start_fall(self) -> None:
         """Initiate a straight-down gravity fall onto the floor ledge at current X."""
@@ -1320,6 +1419,8 @@ class CatBrain:
         self.particles = alive
 
     def _advance_frame(self, dt: float) -> None:
+        if self._dragging:  # posed by the cursor, see _hold_up
+            return
         if self.anim == "jump" and self._jump_frame is not None:
             self.frame_idx = self._jump_frame
             return
@@ -1344,6 +1445,8 @@ class CatBrain:
         self._hover_cooldown = max(0.0, self._hover_cooldown - dt)
 
         self._update_particles(dt, hold)
+        if not self._dragging:
+            self.tilt = math.copysign(max(0.0, abs(self.tilt) - TILT_SETTLE_DEG_PER_SEC * dt), self.tilt)
         self._held = hold
         if hold:
             self._anim_time, self.frame_idx = 0.0, 0  # it starts once the pose is reached
@@ -1357,7 +1460,7 @@ class CatBrain:
                 self.bubble_text = None
 
         if self._dragging:
-            self._set_anim("dragged")
+            self._hold_up(dt)
         elif self._override_kind == "taskbar_hop":
             self._override_timer -= dt
             hop_u, hop_y, self._jump_frame = _jump_sample(self._hop_duration - self._override_timer, self._jump_plan)
@@ -1487,4 +1590,6 @@ class CatBrain:
             mode=self.mode,
             stationary=self.stationary,
             summoned=self.summoned,
+            tilt_deg=self.tilt,
+            pivot=self.pivot,
         )

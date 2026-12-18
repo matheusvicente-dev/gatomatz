@@ -33,6 +33,7 @@ EXPECTED_ANIMATIONS = (
     "sleep",
     "groom",
     "dragged",
+    "drag_lift",
     "taskbar_rest",
     "edge_peek",
     "corner_stretch",
@@ -61,7 +62,8 @@ EXPECTED_FRAME_COUNTS = {
     "jump": 144,
     "sleep": 270,
     "groom": 144,
-    "dragged": 77,
+    "dragged": 33,
+    "drag_lift": 49,
     "taskbar_rest": 227,
     "edge_peek": 157,
     "corner_stretch": 202,
@@ -200,7 +202,7 @@ class TestSpritesContract(unittest.TestCase):
         import sprites
 
         self.assertEqual(set(sprites.ANIMATION_KEYS), set(EXPECTED_ANIMATIONS))
-        self.assertEqual(len(sprites.ANIMATION_KEYS), 26)
+        self.assertEqual(len(sprites.ANIMATION_KEYS), 27)
         self.assertEqual(sprites.ANIM_FRAME_COUNTS, EXPECTED_FRAME_COUNTS)
 
         target_px = sprites.SIZE_PRESETS["medium"]
@@ -216,7 +218,8 @@ class TestSpritesContract(unittest.TestCase):
             right_frames = anim_dict["right"]
             left_frames = anim_dict["left"]
             expected_n = EXPECTED_FRAME_COUNTS[anim]
-            self.assertGreaterEqual(len(right_frames), sprites.MASTER_FPS // 2, f"{anim} is shorter than half a second")
+            if anim not in ("dragged", "drag_lift"):  # posed by the cursor, not played in time
+                self.assertGreaterEqual(len(right_frames), sprites.MASTER_FPS // 2, f"{anim} is shorter than half a second")
             self.assertEqual(len(right_frames), expected_n, f"{anim} frame count mismatch")
             self.assertEqual(len(right_frames), len(left_frames), f"{anim} left/right frame count mismatch")
             right_frames, left_frames = _sampled(right_frames), _sampled(left_frames)
@@ -445,9 +448,9 @@ class TestSpritesContract(unittest.TestCase):
         self.assertEqual(sprites.FPS_OPTIONS, (24, 30, 60, 120, 144))
         for fps in sprites.FPS_OPTIONS:
             cat = brain.CatBrain(win_screen.get_screen_metrics(), 136, 136)
-            cat.on_drag_start(10, 10)  # "dragged" loops until released
+            cat._enter_pose("taskbar_sleep", "sleep", 5.0)
             seen = [cat.tick(1.0 / fps).frame_idx for _ in range(fps)]
-            count = EXPECTED_FRAME_COUNTS["dragged"]
+            count = EXPECTED_FRAME_COUNTS["sleep"]
             self.assertLessEqual(abs(seen[-1] - sprites.MASTER_FPS % count), 1, f"{fps} fps plays at the wrong speed")
             steps = {(b - a) % count for a, b in zip(seen, seen[1:])}
             self.assertLessEqual(steps, {144 // fps, 144 // fps + 1}, f"{fps} fps repeats or skips frames")
@@ -679,7 +682,8 @@ class TestCatBrainV2Contract(unittest.TestCase):
         # Drag & release while stationary=True stays parked at released (x, y)
         cat.on_drag_start(start_x + 20, start_y + 20)
         cat.on_drag_move(640, 420)
-        dragged = cat.tick(0.033)
+        for _ in range(10):  # lifted by the scruff, then hanging
+            dragged = cat.tick(0.033)
         self.assertEqual(dragged.anim, "dragged")
         parked_pos = (dragged.x, dragged.y)
         cat.on_drag_end()
@@ -1644,7 +1648,7 @@ class TestFloorOnlyGravityAndCaptureFixes(unittest.TestCase):
         ends = {a: (a, a) for a in sprites.ANIM_FRAME_COUNTS}
         ends |= {"idle_sit": ("sit", "sit"), "taskbar_rest": ("lie", "lie"), "jump": ("stand", "stand")}
         ends |= {"sit_transition": ("stand", "sit"), "lie_down": ("sit", "lie")}
-        ends |= {"turn_stand": ("stand", "nose"), "turn_sit": ("sit", "nose"), "dragged_in": ("stand", "dragged@26"), "dragged_out": ("dragged", "jump@88")}
+        ends |= {"turn_stand": ("stand", "nose"), "turn_sit": ("sit", "nose"), "drag_lift": ("stand", "dragged@16"), "dragged_out": ("dragged@16", "jump@88")}
         for clip in sprites.TRANSITION_FRAME_COUNTS:
             anim = clip.removesuffix("_in").removesuffix("_out")
             if clip not in ends and clip.endswith("_out"):
@@ -1717,17 +1721,185 @@ class TestFloorOnlyGravityAndCaptureFixes(unittest.TestCase):
         cat = brain.CatBrain(self._make_metrics(), 196, 196)
         body = Transitions(cat)
         cat._enter_pose("taskbar_sleep", "sleep", 5.0)
-        body.tick(1 / 144)  # still lying down
+        before = body.tick(1 / 144)  # still lying down
         cat.on_drag_start(int(cat.x) + 90, int(cat.y) + 90)
-        cat.on_drag_move(int(cat.x) + 290, int(cat.y) - 110)
         st = body.tick(1 / 144)
-        self.assertEqual((st.anim, st.x, st.dissolve > 0.0), ("dragged_in", int(round(cat.x)), True))
+        self.assertEqual((st.anim, st.frame_idx, st.x, st.y), ("drag_lift", 0, before.x, before.y))
+        self.assertGreater(st.dissolve, 0.0)
+        cat.on_drag_move(int(cat.x) + 290, int(cat.y) - 110)
+        for _ in range(60):  # off the floor: hanging within LIFT_SEC
+            st = body.tick(1 / 144)
+        self.assertEqual(st.anim, "dragged")
         cat.on_drag_end()
         self.assertEqual(body.tick(1 / 144).anim, "dragged_out")
         # Interrupting dragged_out mid-air (e.g., set_stationary(True)) must dissolve instead of snapping to sit_transition
         cat.set_stationary(True)
         st_int = body.tick(1 / 144)
         self.assertTrue(st_int.dissolve > 0.0 or self._continuous(("dragged_out", 0, st_int.facing), (st_int.anim, st_int.frame_idx, st_int.facing)))
+
+    def _grab_on_floor(self):
+        import brain
+        from transitions import Transitions
+
+        cat = brain.CatBrain(self._make_metrics(), 196, 196)
+        body = Transitions(cat)
+        for _ in range(20):
+            body.tick(1 / 144)
+        sx, sy = cat._scruff(0.0)
+        cursor = (round(cat.x + sx + 6), round(cat.y + sy + 10))  # a little off the scruff
+        cat.on_drag_start(*cursor)
+        return cat, body, cursor
+
+    def test_lift_follows_the_cursor_and_lowering_sets_the_paws_back_down(self) -> None:
+        cat, body, (mx, my) = self._grab_on_floor()
+        floor = cat._floor_y_for_x(cat.x)
+        lifts = []
+        for k in range(320):  # 160 px up, slower than the fastest lift
+            cy = round(my - k * 0.5)
+            cat.on_drag_move(mx, cy)
+            st = body.tick(1 / 144)
+            lifts.append(cat.lift)
+            if cat.lift < 1.0:
+                self.assertEqual(st.y, round(floor), "left the floor before the paws did")
+                self.assertAlmostEqual(cat.y + cat._grip(cat.lift)[1], cy, delta=1.0)  # 1:1 under the cursor
+            else:
+                self.assertEqual(st.y, round(cy - cat._scruff(1.0)[1]), "not hanging from the scruff")
+        self.assertEqual(lifts, sorted(lifts))
+        self.assertEqual(lifts[-1], 1.0)
+        self.assertLess(cat.y, floor - 60)
+        for k in range(400):  # back down, and on past the floor
+            cat.on_drag_move(mx, round(my - 160 + k * 0.5))
+            st = body.tick(1 / 144)
+            self.assertLessEqual(cat.y, floor)
+        self.assertEqual((cat.lift, st.anim, st.frame_idx, st.y), (0.0, "drag_lift", 0, round(floor)))
+
+    def test_held_cat_never_jumps_ahead_of_the_cursor(self) -> None:
+        import math
+        import random
+
+        cat, body, cursor = self._grab_on_floor()
+        rng = random.Random(7)
+        last_pos, last_cursor = (cat.x, cat.y), cursor
+        for n in range(2000):
+            if rng.random() < 0.05:  # a flick: far in one event
+                cursor = (cursor[0] + rng.uniform(-250, 250), cursor[1] + rng.uniform(-250, 150))
+            else:  # jitter, stops and reversals
+                cursor = (cursor[0] + rng.choice((0.0, 0.0, rng.uniform(-6, 6))), cursor[1] + rng.uniform(-6, 5))
+            cursor = (min(1900.0, max(20.0, cursor[0])), min(1070.0, max(20.0, cursor[1])))
+            cat.on_drag_move(round(cursor[0]), round(cursor[1]))
+            body.tick(1 / 144)
+            moved = math.dist((cat.x, cat.y), last_pos)
+            self.assertLessEqual(moved, math.dist(cursor, last_cursor) + 5.0, f"jumped at tick {n}")
+            self.assertLessEqual(cat.y, cat._floor_y_for_x(cat.x))
+            last_pos, last_cursor = (cat.x, cat.y), cursor
+
+    def test_held_cat_swings_under_the_cursor_and_settles(self) -> None:
+        import math
+
+        import brain
+
+        for facing in ("right", "left"):
+            cat = brain.CatBrain(self._make_metrics(), 196, 196)
+            cat.x, cat.y, cat.facing = 700.0, 200.0, facing
+            sx, sy = cat._scruff(0.0)
+            cat.on_drag_start(round(cat.x + sx), round(cat.y + sy))  # in mid-air: hangs at once
+            for _ in range(60):
+                cat.tick(1 / 144)
+            mx, my = cat._cursor
+            tilts, frames = [], []
+            for k in range(144 * 8):
+                cat.on_drag_move(round(mx) + 10 * min(k, 29), round(my))  # 290 px to the right in 0.2 s, then still
+                st = cat.tick(1 / 144)
+                self.assertEqual(st.anim, "dragged")
+                tilts.append(st.tilt_deg)
+                frames.append(st.frame_idx)
+            self.assertLess(min(tilts[:60]), -10.0, "the body did not lag behind the hand")
+            self.assertGreater(max(tilts[60:300]), 5.0, "it did not swing back")
+            self.assertLessEqual(max(map(abs, tilts)), 35.0)
+            self.assertLess(max(map(abs, tilts[-144:])), 2.0, "still swinging after 7 s")
+            if facing == "right":  # legs trail the body's turn: toward +x in the facing-right frames
+                self.assertGreater(max(frames[:40]), 20)
+            else:
+                self.assertLess(min(frames[:40]), 12)
+
+        cat = brain.CatBrain(self._make_metrics(), 196, 196)
+        cat.on_drag_start(900, 300)
+        for k in range(300):  # long frames and a cursor that teleports
+            cat.on_drag_move(420 + (k % 7) * 160, 200 + (k % 3) * 90)
+            st = cat.tick(0.1)
+            self.assertTrue(math.isfinite(st.tilt_deg) and abs(st.tilt_deg) <= 35.0)
+            self.assertTrue(math.isfinite(cat._legs) and 0 <= st.frame_idx < EXPECTED_FRAME_COUNTS[st.anim])
+
+    def test_letting_go_sets_the_paws_down_or_drops(self) -> None:
+        for lift_px in (0, 40):  # standing, and half lifted with the hind paws on the floor
+            cat, body, (mx, my) = self._grab_on_floor()
+            floor = round(cat._floor_y_for_x(cat.x))
+            for k in range(144):
+                cat.on_drag_move(mx, round(my - lift_px * min(1.0, k / 100)))
+                st = body.tick(1 / 144)
+            self.assertEqual((st.anim, st.frame_idx == 0), ("drag_lift", lift_px == 0))
+            cat.on_drag_end()
+            shown = [st] + [body.tick(1 / 144) for _ in range(150)]
+            lifts = [s.frame_idx for s in shown if s.anim == "drag_lift"]
+            self.assertEqual(lifts, sorted(lifts, reverse=True))
+            self.assertLessEqual(len(lifts), 49 // 2 + 2, "slower than the lift")
+            self.assertEqual({s.y for s in shown}, {floor})
+            self.assertIn("idle_sit", [s.anim for s in shown])
+            self.assertTrue(all(s.tilt_deg == 0.0 and not s.dissolve for s in shown))
+            for a, b in zip(shown, shown[1:]):
+                self.assertTrue(self._continuous((a.anim, a.frame_idx, a.facing), (b.anim, b.frame_idx, b.facing)))
+
+        cat, body, (mx, my) = self._grab_on_floor()  # hanging well above the floor, swinging
+        for k in range(160):
+            cat.on_drag_move(mx + 8 * max(0, k - 145), my - 2 * min(k, 120))
+            st = body.tick(1 / 144)
+        self.assertEqual(st.anim, "dragged")
+        self.assertLess(st.tilt_deg, -1.0)
+        cat.on_drag_end()
+        shown = [body.tick(1 / 144) for _ in range(300)]
+        self.assertEqual(shown[0].anim, "dragged_out")
+        tilts = [abs(s.tilt_deg) for s in shown]
+        self.assertEqual(tilts, sorted(tilts, reverse=True), "the angle snapped")
+        self.assertEqual(tilts[round(0.15 * 144) + 1], 0.0)
+        self.assertTrue({"jump", "idle_sit"} <= {s.anim for s in shown})
+        self.assertEqual(shown[-1].y, round(cat._floor_y_for_x(cat.x)))
+
+    def test_hovering_at_the_top_of_the_lift_never_flickers(self) -> None:
+        import math
+
+        cat, body, (mx, my) = self._grab_on_floor()
+        k = 0
+        while cat.lift < 1.0:  # up to where the paws leave the floor
+            k += 1
+            cat.on_drag_move(mx, round(my - k * 0.5))
+            body.tick(1 / 144)
+        edge = my - k * 0.5
+        last, anims = None, set()
+        for k in range(1500):  # a few px above and below it, swaying sideways
+            cat.on_drag_move(round(mx + 30 * math.sin(k / 40)), round(edge + 6 * math.sin(k / 9)))
+            st = body.tick(1 / 144)
+            frame = (st.anim, st.frame_idx, st.facing)
+            self.assertEqual(st.dissolve, 0.0)
+            if last is not None:
+                self.assertTrue(self._continuous(last, frame), f"{last} -> {frame}")
+            last = frame
+            anims.add(st.anim)
+        self.assertEqual(anims, {"drag_lift", "dragged"})
+
+    def test_swinging_cat_turns_around_the_scruff_without_clipping(self) -> None:
+        from main import GatoMatzApp
+
+        app = GatoMatzApp(size_name="large", enable_tray=False)
+        try:
+            pivot = app.brain._scruff(1.0)
+            for idx in range(0, EXPECTED_FRAME_COUNTS["dragged"], 8):
+                frame = app.cat_photos["dragged"]["right"][idx]
+                for tilt in (-35.0, 35.0):
+                    turned = app._compose_rgba_frame(frame, [], None, (0.0, 0.0), 1.0, tilt, pivot)
+                    left, top, right, bottom = turned.getchannel("A").getbbox()
+                    self.assertTrue(0 < left and 0 < top and right < app.canvas_w and bottom < app.canvas_h, (idx, tilt))
+        finally:
+            app.close()
 
     def test_icon_perch_jump_to_desktop_stays_on_desktop(self) -> None:
         import brain

@@ -367,8 +367,8 @@ def apply_pose(rig, parts: dict, pose: dict) -> None:
             ob.update_tag()
     _place(pbs["hips"], (hx, 0.0, hz), hp)
     _rot(pbs["pelvis"], pose["pelvis"])
-    for name, (pt, yw) in zip(("spine1", "spine2", "chest"), pose["spine"]):
-        _rot(pbs[name], pt, yw)
+    for name, rot in zip(("spine1", "spine2", "chest"), pose["spine"]):
+        _rot(pbs[name], *rot)
     _rot(pbs["neck"], *pose["neck"])
     _rot(pbs["head"], *pose["head"])
     # Rotate unified ear bones back/down cleanly when ears flatten (+ears = airplane/flattened back)

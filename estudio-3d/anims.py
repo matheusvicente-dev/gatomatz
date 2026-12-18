@@ -963,6 +963,344 @@ def a_edge_hide(t):
 
 
 # ---------------------------------------------------------------------------
+# Gravity, dizzy & top-edge hang animations (additive)
+# ---------------------------------------------------------------------------
+
+N_FALL_TWIST = 72
+N_DIZZY = 192
+N_HANG_TOP = 200
+N_HANG_TOP_IN = 52
+N_HANG_TOP_OUT = 26
+
+
+def _mmul(a: tuple, b: tuple) -> tuple:
+    return tuple(tuple(sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)) for i in range(3))
+
+
+def _mvec(m: tuple, v: tuple[float, float, float]) -> tuple[float, float, float]:
+    return (
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    )
+
+
+def _euler_xyz(rx: float, ry: float, rz: float) -> tuple:
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    return (
+        (cy * cz, sx * sy * cz - cx * sz, cx * sy * cz + sx * sz),
+        (cy * sz, sx * sy * sz + cx * cz, cx * sy * sz - sx * cz),
+        (-sy, sx * cy, cx * cy),
+    )
+
+
+def _bone_basis(head: tuple[float, float, float], tail: tuple[float, float, float]) -> tuple:
+    """Rest-pose column basis (x, y, z) matching rig.py align_roll((0, 1, 0) x d)."""
+    dx, dy, dz = tail[0] - head[0], tail[1] - head[1], tail[2] - head[2]
+    ln = math.sqrt(dx * dx + dy * dy + dz * dz)
+    by = (dx / ln, dy / ln, dz / ln)
+    zx, zy, zz = dz, 0.0, -dx  # (0, 1, 0) x by
+    zn = math.sqrt(zx * zx + zy * zy + zz * zz)
+    bz = (zx / zn, zy / zn, zz / zn)
+    bx = (by[1] * bz[2] - by[2] * bz[1], by[2] * bz[0] - by[0] * bz[2], by[0] * bz[1] - by[1] * bz[0])
+    return ((bx[0], by[0], bz[0]), (bx[1], by[1], bz[1]), (bx[2], by[2], bz[2]))
+
+
+_SPINE_REST = (
+    ((-0.115, 0.0, 0.258), (-0.015, 0.0, 0.264)),
+    ((-0.015, 0.0, 0.264), (0.075, 0.0, 0.264)),
+    ((0.075, 0.0, 0.264), (0.148, 0.0, 0.268)),
+)
+_SPINE_M = tuple(_bone_basis(h, t) for h, t in _SPINE_REST)
+_SPINE_MT = tuple(tuple(tuple(m[j][i] for j in range(3)) for i in range(3)) for m in _SPINE_M)
+
+
+def _chest_frame(p: dict) -> tuple[tuple[float, float, float], tuple]:
+    """Exact 3D armature-space origin (chest head) and 3x3 rotation matrix of `chest`."""
+    hx, hz, hp = p["hips"]
+    pos = [hx, 0.0, hz]
+    r = _euler_xyz(0.0, math.radians(hp), 0.0)
+    for idx, spec in enumerate(p["spine"]):
+        pt = spec[0]
+        yw = spec[1]
+        rl = spec[2] if len(spec) > 2 else 0.0
+        rb = _euler_xyz(math.radians(pt), math.radians(rl), math.radians(yw))
+        r = _mmul(r, _mmul(_SPINE_M[idx], _mmul(rb, _SPINE_MT[idx])))
+        if idx < 2:
+            h, t = _SPINE_REST[idx]
+            step = _mvec(r, (t[0] - h[0], t[1] - h[1], t[2] - h[2]))
+            pos = [pos[0] + step[0], pos[1] + step[1], pos[2] + step[2]]
+    return (pos[0], pos[1], pos[2]), r
+
+
+def a_fall_twist(t: float) -> dict:
+    """Two-stage feline righting reflex from upside-down tumble (180 deg) to a_jump(90/144)."""
+    u = t * N_FALL_TWIST / (N_FALL_TWIST - 1)
+    end = a_jump(90 / 144.0)
+    if u >= 1.0 - 1e-9:
+        return end
+
+    p = stand()
+    p["ground"] = False
+
+    # Stage 1: head, neck, chest lead the righting twist; Stage 2: pelvis & hind legs whip around
+    front_prog = ease(min(1.0, u / 0.64))
+    rear_prog = ease(max(0.0, min(1.0, (u - 0.16) / 0.72)))
+    rroll = -180.0 * (1.0 - rear_prog)
+
+    # Differential twist: cap spine twist smoothly across spine1/spine2/chest (~66 deg max), extra lead on neck/head
+    diff = max(0.0, (front_prog - rear_prog) * 180.0)
+    spine_tw = min(66.0, 0.72 * diff) * (1.0 - ease(max(0.0, (u - 0.78) / 0.22)))
+    neck_tw = min(26.0, 0.26 * diff) * (1.0 - ease(max(0.0, (u - 0.78) / 0.22)))
+    head_tw = min(22.0, 0.22 * diff) * (1.0 - ease(max(0.0, (u - 0.78) / 0.22)))
+
+    arch = math.sin(math.pi * max(0.0, min(1.0, (u - 0.08) / 0.78)))
+    curl0 = 1.0 - ease(min(1.0, u / 0.42))
+    settle = ease(max(0.0, min(1.0, (u - 0.65) / 0.35)))
+
+    hx = -0.115
+    hz = 0.252 + (end["hips"][1] - 0.252) * ease(u)
+    hp = -8.0 * curl0 + 4.0 * arch + (end["hips"][2] + 2.0) * settle
+    p["hips"] = (hx, hz, hp)
+    p["pelvis"] = 8.0 * curl0 - 4.0 * arch
+
+    sp_pitch = 7.0 * curl0 - 7.5 * arch
+    sp_yaw = -7.0 * arch
+    p["spine"] = [
+        (0.9 * sp_pitch, 0.8 * sp_yaw, 0.28 * spine_tw),
+        (1.1 * sp_pitch, 1.1 * sp_yaw, 0.37 * spine_tw),
+        (0.9 * sp_pitch, 0.7 * sp_yaw, 0.35 * spine_tw),
+    ]
+
+    p["neck"] = (22.0 * curl0 - 12.0 * arch + end["neck"][0] * settle, -12.0 * arch, neck_tw)
+    p["head"] = (14.0 * curl0 - 10.0 * arch + end["head"][0] * settle, -10.0 * arch, head_tw)
+
+    # Keep torso COM descending smoothly while rolling so the cat stays framed cleanly
+    com_z = 0.41 + (0.3002 - 0.41) * ease(u)
+    roll_rad = math.radians(rroll)
+    rz = com_z - 0.25 * math.cos(roll_rad)
+    rx = 0.25 * math.sin(roll_rad) * math.tan(math.radians(CAM_AZ)) * (1.0 - settle)
+    p["root"] = (rx, rz, rroll, 0.0)
+
+    # Forelegs: tucked against the twisted chest at u=0..0.48, then reaching down to pre-touchdown
+    c_origin, c_rot = _chest_frame(p)
+    u_f_ext = ease(max(0.0, min(1.0, (u - 0.48) / 0.52)))
+    for leg, sgn in (("fL", 1), ("fR", -1)):
+        # Tucked paw in chest-local coords (chest origin is at rest (0.075, 0, 0.264))
+        local_paw = (0.068 + (0.008 if sgn < 0 else 0.0), 0.050 * sgn, -0.095)
+        local_jnt = (-0.022, 0.012 * sgn, 0.024)
+        wp = _mvec(c_rot, local_paw)
+        wj = _mvec(c_rot, local_jnt)
+        tuck_paw = (c_origin[0] + wp[0], c_origin[1] + wp[1], c_origin[2] + wp[2], 58.0)
+        p["paws"][leg] = blend(tuck_paw, end["paws"][leg], u_f_ext)
+        p["joints"][leg] = blend(wj, end["joints"][leg], u_f_ext)
+
+    # Hind legs: curled at u=0, slightly extended mid-stage-1 (inertia), tucked in whip, then extending
+    u_h_out = math.sin(math.pi * max(0.0, min(1.0, (u - 0.14) / 0.46)))
+    u_h_ext = ease(max(0.0, min(1.0, (u - 0.58) / 0.42)))
+    for leg, sgn in (("hL", 1), ("hR", -1)):
+        px = -0.148 - 0.036 * u_h_out + (0.006 if sgn > 0 else -0.006)
+        py = 0.042 * sgn
+        pz = 0.135 - 0.025 * u_h_out
+        tuck_paw = (px, py, pz, 48.0 - 10.0 * u_h_out)
+        tuck_jnt = (-0.042, 0.0, 0.038 + 0.015 * u_h_out)
+        p["paws"][leg] = blend(tuck_paw, end["paws"][leg], u_h_ext)
+        p["joints"][leg] = blend(tuck_jnt, end["joints"][leg], u_h_ext)
+
+    # Counterweight tail whip + settle to jump[90]
+    tail_tuck = [(-16.0, 14.0 * arch), (-12.0, 18.0 * arch), (8.0, 14.0 * arch), (14.0, 8.0 * arch), (10.0, 0.0), (4.0, 0.0)]
+    p["tail"] = blend(tail_tuck, end["tail"], settle)
+    p["ears"] = 0.55 + (end["ears"] - 0.55) * settle
+    p["eyes"] = 1.0
+    lag_air = (0.0, 0.12 * math.sin(roll_rad), 0.12 * math.cos(roll_rad))
+    p["fur_lag"] = blend(lag_air, end["fur_lag"], ease(max(0.0, (u - 0.55) / 0.45)))
+
+    # Smooth final settle into exact end pose over last 10%
+    if u > 0.90:
+        fin = ease((u - 0.90) / 0.10)
+        q = blend(p, end, fin)
+        q["ground"] = False
+        return q
+    return p
+
+
+def a_dizzy(t: float) -> dict:
+    """Woozy grounded wobble loop with slow figure-8 sway, half-closed eyes, and one front paw stumble."""
+    p = stand()
+    env = 0.5 * (1.0 - math.cos(2.0 * math.pi * t))
+    lat = math.sin(2.0 * math.pi * t) * env
+    # Zero value and derivative at t=0 so dizzy_in blends seamlessly from stand()
+    sw_x = 0.024 * math.sin(2.0 * math.pi * t) * env + 0.016 * env * math.cos(2.0 * math.pi * t)
+    sw_z = -0.016 * env - 0.006 * math.sin(4.0 * math.pi * t) * env
+
+    p["hips"] = (-0.115 + sw_x, 0.258 + sw_z, 1.0 + 4.5 * env + 3.5 * lat)
+    p["pelvis"] = -1.5 * env
+    p["spine"] = [
+        (1.5 * env, 14.0 * lat),
+        (2.0 * env, 14.0 * lat),
+        (1.0 * env, 9.0 * lat),
+    ]
+    p["neck"] = (-2.0 + 9.0 * env + 4.0 * osc(t, -0.10) * env, 14.0 * lat, 13.0 * lat)
+    p["head"] = (
+        5.0 + 9.0 * env + 5.0 * osc(2.0 * t) * env,
+        18.0 * osc(t, -0.12) * env,
+        24.0 * osc(t, -0.08) * env,
+    )
+    p["ears"] = 0.54 + 0.08 * osc(t, 0.15) * env
+    p["eyes"] = (0.41 + 0.03 * math.cos(2.0 * math.pi * t)) * blink(t, 0.23, 0.34, 0.07) * blink(t, 0.67, 0.74, 0.05)
+
+    # One small stumble-lift & set-down of fR mid-loop; all other paws stay firmly planted on z=0
+    if 0.44 < t < 0.62:
+        st_u = (t - 0.44) / 0.18
+        lift = math.sin(math.pi * st_u) ** 1.3
+        x, y, z, _ = p["paws"]["fR"]
+        p["paws"]["fR"] = (x + 0.022 * math.sin(math.pi * st_u), y - 0.012 * lift, z + 0.032 * lift, 22.0 * lift)
+        jx, jy, jz = p["joints"]["fR"]
+        p["joints"]["fR"] = (jx - 0.008 * lift, jy, jz + 0.004 * lift)
+
+    base_tail = [(-22.0, 0.0), (-10.0, 0.0), (4.0, 0.0), (8.0, 0.0), (6.0, 0.0), (4.0, 0.0)]
+    p["tail"] = [(pt + 2.5 * osc(t, -0.1 * i) * env, yw - 14.0 * osc(t, -0.12 * i) * env * (0.5 + 0.15 * i)) for i, (pt, yw) in enumerate(base_tail)]
+    p["fur_lag"] = (0.0, -0.03 * lat, 0.0)
+    return p
+
+
+HANG_TOP_YAW = -22.0
+HANG_TOP_RZ = 0.264
+HANG_TOP_GRIP_X = 0.084
+HANG_TOP_GRIP_Z = 0.542
+
+
+def a_hang_top(t: float) -> dict:
+    """Hanging from top screen edge by both front paws with pendulum sway and hind-leg tread."""
+    p = stand()
+    sw = osc(t)
+    sw_lag = osc(t, -0.10)
+    sw_tail = osc(t, -0.16)
+
+    p["root"] = (0.0, HANG_TOP_RZ, 0.0, HANG_TOP_YAW)
+    p["hips"] = (-0.012 + 0.048 * sw, 0.088 + 0.006 * sw * sw, -77.0 - 8.5 * sw)
+    p["pelvis"] = -6.0
+    p["spine"] = [
+        (-2.5 - 1.8 * sw_lag, 3.0 * sw),
+        (-2.5 - 1.4 * sw_lag, 3.5 * sw),
+        (-2.0, 2.0 * sw),
+    ]
+    p["neck"] = (40.0 + 3.0 * sw, 5.0 * sw_lag, 0.0)
+    p["head"] = (36.0 - 4.0 * sw, -16.0 + 5.0 * sw_lag, -4.0 * sw)
+    p["ears"] = 0.48
+    p["eyes"] = blink(t, 0.78, 0.84)
+    p["ground"] = False
+
+    # Both front paws stay anchored near the top rim (never clipped by frame top)
+    for leg, sgn in (("fL", 1), ("fR", -1)):
+        set_paw(p, leg, HANG_TOP_GRIP_X, HANG_TOP_GRIP_Z, pitch=22.0 + 3.0 * sw, y=0.060 * sgn, joint=(-0.010, 0.006 * sgn, -0.029))
+
+    # Dangling hind legs + playful alternating mid-loop tread
+    tread_r = swell((t - 0.25) / 0.27) if 0.25 < t < 0.52 else 0.0
+    tread_l = swell((t - 0.44) / 0.27) if 0.44 < t < 0.71 else 0.0
+    for leg, tr in (("hL", tread_l), ("hR", tread_r)):
+        ang = -86.0 + 12.0 * sw_lag + 22.0 * tr
+        ln = 0.195 - 0.040 * tr
+        dangle(p, leg, ang, ln, (-0.034, 0.0, 0.060), 56.0 + 14.0 * tr, swing=16.0 * sw_lag)
+
+    # Counterweight tail curving back & slightly up so it clears the bottom frame edge cleanly
+    base_tail = [(48.0, 0.0), (26.0, 0.0), (14.0, 0.0), (2.0, 0.0), (-10.0, 0.0), (-16.0, 0.0)]
+    p["tail"] = [(pt + 5.0 * sw_tail * (0.4 + 0.1 * i), 14.0 * sw_tail * (0.35 + 0.13 * i)) for i, (pt, _) in enumerate(base_tail)]
+    p["fur_lag"] = (-0.05 * sw_lag, 0.02 * sw_lag, 0.04)
+    return p
+
+
+def a_hang_top_in(t: float) -> dict:
+    """One-shot transition from a_climb_edge(0.0) reaching over the top edge into a_hang_top(0.0)."""
+    u = t * N_HANG_TOP_IN / (N_HANG_TOP_IN - 1)
+    a = a_climb_edge(0.0)
+    if u <= 1e-9:
+        return a
+    b = a_hang_top(0.0)
+    if u >= 1.0 - 1e-9:
+        return b
+
+    k = ease(u)
+    p = blend(a, b, k)
+    p["ground"] = False
+
+    # Front paws reach up and slightly forward over the rim (never exceeding grip_z)
+    for leg, sgn, delay in (("fL", 1, 0.0), ("fR", -1, 0.08)):
+        ul = max(0.0, min(1.0, (u - delay) / (1.0 - delay)))
+        kl = ease(ul)
+        ax, ay, az, ap = a["paws"][leg]
+        bx, by, bz, bp = b["paws"][leg]
+        arc = math.sin(math.pi * ul)
+        p["paws"][leg] = (
+            ax + (bx - ax) * kl + 0.028 * arc,
+            ay + (by - ay) * kl + 0.018 * sgn * arc,
+            az + (bz - az) * (kl ** 0.72),
+            ap + (bp - ap) * kl - 12.0 * arc,
+        )
+        p["joints"][leg] = blend(a["joints"][leg], b["joints"][leg], kl)
+
+    # Hind paws push off the wall then drop into a gentle hang
+    for leg, delay in (("hL", 0.02), ("hR", 0.10)):
+        ul = max(0.0, min(1.0, (u - delay) / (1.0 - delay)))
+        kl = ease(ul)
+        ax, ay, az, ap = a["paws"][leg]
+        bx, by, bz, bp = b["paws"][leg]
+        arc = math.sin(math.pi * ul)
+        p["paws"][leg] = (
+            ax + (bx - ax) * kl - 0.045 * arc,
+            ay + (by - ay) * kl,
+            az + (bz - az) * kl - 0.020 * arc,
+            ap + (bp - ap) * kl,
+        )
+        p["joints"][leg] = blend(a["joints"][leg], b["joints"][leg], kl)
+
+    return p
+
+
+def a_hang_top_out(t: float) -> dict:
+    """One-shot release from a_hang_top(0.0) dropping cleanly into a_jump(90/144.0)."""
+    u = t * N_HANG_TOP_OUT / (N_HANG_TOP_OUT - 1)
+    a = a_hang_top(0.0)
+    if u <= 1e-9:
+        return a
+    b = a_jump(90 / 144.0)
+    if u >= 1.0 - 1e-9:
+        return b
+
+    k = ease(u)
+    p = blend(a, b, k)
+    p["ground"] = False
+
+    # Gravity-accelerated drop on root z while body rotates forward to dive pose
+    arx, arz, aroll, ayaw = a["root"]
+    brx, brz, broll, byaw = b["root"]
+    p["root"] = (
+        arx + (brx - arx) * k,
+        arz + (brz - arz) * (u ** 1.45),
+        aroll + (broll - aroll) * k,
+        ayaw + (byaw - ayaw) * k,
+    )
+
+    # Sweep releasing front arms forward in front of chest so they never clip the ribcage/neck
+    arc = math.sin(math.pi * u)
+    for leg in ("fL", "fR"):
+        ax, ay, az, ap = a["paws"][leg]
+        bx, by, bz, bp = b["paws"][leg]
+        p["paws"][leg] = (
+            ax + (bx - ax) * k + 0.085 * arc,
+            ay + (by - ay) * k,
+            az + (bz - az) * k - 0.045 * arc,
+            ap + (bp - ap) * k,
+        )
+        jx, jy, jz = p["joints"][leg]
+        p["joints"][leg] = (jx - 0.015 * arc, jy, jz)
+
+    return p
+
+
+# ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
 
@@ -1006,6 +1344,9 @@ ANIMS: dict[str, tuple[int, callable]] = {
     "hunt_wiggle": (N_HUNT, a_hunt_wiggle),
     "wake_yawn": (N_WAKE, a_wake_yawn),
     "edge_hide": (N_HIDE, a_edge_hide),
+    "fall_twist": (N_FALL_TWIST, a_fall_twist),
+    "dizzy": (N_DIZZY, a_dizzy),
+    "hang_top": (N_HANG_TOP, a_hang_top),
 }
 
 
@@ -1036,6 +1377,7 @@ LEADS: dict[str, tuple[callable, int, bool]] = {
     "climb_edge": (stand, 56, True),
     "hunt_wiggle": (stand, 28, False),
     "edge_hide": (stand, 32, False),
+    "dizzy": (stand, 28, False),
 }
 MOVING_LEADS = {"walk": 32, "trot_run": 28}  # blended in while already walking
 
@@ -1114,6 +1456,8 @@ TRANSITIONS: dict[str, tuple[int, callable]] = {
     "turn_stand": (N_TURN_STAND, lambda t: _turn(stand(), t * N_TURN_STAND / (N_TURN_STAND - 1), (("fR", 0.0, 0.4), ("hL", 0.2, 0.4), ("fL", 0.4, 0.4), ("hR", 0.6, 0.4)))),
     "turn_sit": (N_TURN_SIT, lambda t: _turn(sit(), t * N_TURN_SIT / (N_TURN_SIT - 1), (("fR", 0.05, 0.45), ("fL", 0.5, 0.45)))),
     "hunt_pounce_in": (N_POUNCE, a_hunt_pounce_in),
+    "hang_top_in": (N_HANG_TOP_IN, a_hang_top_in),
+    "hang_top_out": (N_HANG_TOP_OUT, a_hang_top_out),
 }
 for _name, _m in MOVING_LEADS.items():
     _n, _fn = ANIMS[_name]

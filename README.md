@@ -48,7 +48,7 @@ O GatoMatz não usa a internet e não coleta nenhum dado. Para andar em cima das
 | [`imagens/`](imagens) | Os quadros do gato em três tamanhos, os ícones de reação e o ícone do programa |
 | [`estudio-3d/`](estudio-3d) | Os scripts do Blender que esculpem, animam e fotografam o gato |
 | [`testes/`](testes) | Os testes automáticos |
-| [`ferramentas/`](ferramentas) | O script que gera o `GatoMatz.exe` |
+| [`ferramentas/`](ferramentas) | Os scripts que geram o `GatoMatz.exe` e redesenham os quadros do gato |
 | [`documentos/`](documentos) | A imagem desta página |
 
 <details>

@@ -861,9 +861,11 @@ def setup_render(res: int = 512, samples: int = 64) -> None:
 
 
 def place_camera(az_deg: float, el_deg: float | None = None) -> None:
-    """Orbit the ortho camera; ground z=0 sits at 95% of frame height (app GROUND_Y_RATIO)."""
+    """Orbit the ortho camera; ground z=0 sits at 95% of frame height (app GROUND_Y_RATIO).
+
+    Level by default: any tilt puts the far paws a few pixels above the near ones, and the cat floats."""
     if el_deg is None:
-        el_deg = float(os.environ.get("CAT_EL", "0.0" if os.environ.get("CAT_FACE") else "6.0"))
+        el_deg = float(os.environ.get("CAT_EL", "0.0"))
     cam = bpy.context.scene.camera
     az, el = math.radians(az_deg), math.radians(el_deg)
     to_cam = Vector((math.sin(az) * math.cos(el), -math.cos(az) * math.cos(el), math.sin(el)))
@@ -932,6 +934,9 @@ def render_poses(parts: dict, jobs: list[tuple[str, dict]]) -> None:
         if view is not None:
             place_camera(view)
         R.apply_pose(parts["rig"], parts, pose)
+        if float(os.environ.get("CAT_EL", "0.0")) == 0.0:
+            # Seen edge-on the floor shows no shadow, but its bounce light must not switch off for a cat in the air
+            bpy.data.objects["ground"].hide_render = False
         if os.environ.get("CAT_FACE"):
             bpy.context.view_layer.update()
             from bpy_extras.object_utils import world_to_camera_view

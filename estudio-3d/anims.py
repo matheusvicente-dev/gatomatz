@@ -1,4 +1,4 @@
-"""Pose library + the 26 desktop-pet animations as pose(t) functions (t in [0, 1), looping)."""
+"""Pose library + the 27 desktop-pet animations as pose(t) functions (t in [0, 1), looping)."""
 
 from __future__ import annotations
 
@@ -19,6 +19,10 @@ def rot(v: tuple[float, float], deg: float) -> tuple[float, float]:
 
 def _add(a, b):
     return (a[0] + b[0], a[1] + b[1])
+
+
+def _sub(a, b):
+    return (a[0] - b[0], a[1] - b[1])
 
 
 def shoulder(p: dict) -> tuple[float, float]:
@@ -77,6 +81,7 @@ def stand(t: float = 0.0) -> dict:
     p["neck"] = (-2.0, 0.0, 0.0)
     # Natural relaxed feline tail carriage (gentle downward S-sweep with soft upturned plume)
     p["tail"] = [(-18.0, 0.0), (-8.0, 0.0), (6.0, 0.0), (12.0, 0.0), (10.0, 0.0), (6.0, 0.0)]
+    p["fur_lag"] = (0.0, 0.0, 0.0)  # so walk_out / trot_run_out blend the fur back to rest and end exactly on stand()
     return p
 
 
@@ -189,7 +194,7 @@ def crouch(t: float = 0.0) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# The 26 animations at 144 fps (frame counts must match sprites.ANIM_FRAME_COUNTS)
+# The 27 animations at 144 fps (frame counts must match sprites.ANIM_FRAME_COUNTS)
 # ---------------------------------------------------------------------------
 
 def a_idle_sit(t):
@@ -375,25 +380,207 @@ def a_groom(t):
     return p
 
 
-def a_dragged(t):
+# ---------------------------------------------------------------------------
+# Picked up with the mouse: a hand holds the scruff and the app swings the sprite about it
+# ---------------------------------------------------------------------------
+
+CAM_AZ, CAM_EL = 38.0, 0.0  # cat3d.setup_render / place_camera
+SCRUFF = (0.170, 0.334)  # rest XZ of the nape a hand grabs, carried by the neck bone (the app's pivot)
+
+
+def scruff(p: dict) -> tuple[float, float]:
+    """Forward kinematics XZ of the scruff, like shoulder()."""
+    hx, hz, a = p["hips"]
+    s = [pt for pt, _ in p["spine"]]
+    pos = _add((hx, hz), rot((0.100, 0.006), a + s[0]))
+    pos = _add(pos, rot((0.090, 0.000), a + s[0] + s[1]))
+    pos = _add(pos, rot((0.073, 0.004), a + s[0] + s[1] + s[2]))
+    return _add(pos, rot((SCRUFF[0] - 0.148, SCRUFF[1] - 0.268), a + sum(s) + p["neck"][0]))
+
+
+def _unscreen(right: float, up: float, yaw: float) -> tuple[float, float]:
+    """Rig XZ of the midline point that the camera shows at (right, up), the root at the origin."""
+    b, el = math.radians(CAM_AZ - yaw), math.radians(CAM_EL)
+    x = right / math.cos(b)
+    return x, (up + x * math.sin(el) * math.sin(b)) / math.cos(el)
+
+
+def screen(x: float, z: float, yaw: float) -> tuple[float, float]:
+    """Camera right / up of the midline point (x, 0, z), the root at the origin."""
+    b, el = math.radians(CAM_AZ - yaw), math.radians(CAM_EL)
+    return x * math.cos(b), z * math.cos(el) - x * math.sin(el) * math.sin(b)
+
+
+def hold(p: dict, right: float, up: float) -> None:
+    """Slide the body so the scruff lands on that screen point."""
+    x, z = _unscreen(right, up, p["root"][3])
+    sx, sz = scruff(p)
+    hx, hz, a = p["hips"]
+    p["hips"] = (hx + x - sx, hz + z - sz, a)
+
+
+def _view(yaw: float) -> tuple[float, float, float, float, float]:
+    """Screen right (x, y) and the line of sight (x, y, z) in rig axes for a cat turned by root yaw."""
+    b, y, el = math.radians(CAM_AZ - yaw), math.radians(yaw), math.radians(CAM_EL)
+    tx, ty = math.sin(math.radians(CAM_AZ)) * math.cos(el), -math.cos(math.radians(CAM_AZ)) * math.cos(el)
+    return math.cos(b), math.sin(b), tx * math.cos(y) + ty * math.sin(y), -tx * math.sin(y) + ty * math.cos(y), math.sin(el)
+
+
+def spin(v, deg: float, yaw: float) -> tuple[float, float, float]:
+    """Rotate a rig-axes vector about the line of sight: + swings a hanging limb toward screen +x."""
+    k = _view(yaw)[2:]
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    d = sum(a * b for a, b in zip(k, v))
+    kv = (k[1] * v[2] - k[2] * v[1], k[2] * v[0] - k[0] * v[2], k[0] * v[1] - k[1] * v[0])
+    return tuple(v[i] * c + kv[i] * s + k[i] * d * (1.0 - c) for i in range(3))
+
+
+def dangle(p: dict, leg: str, angle: float, length: float, joint, pitch: float, swing: float = 0.0) -> None:
+    """Hang a paw from its shoulder / hip (angle in the cat's side plane, -90 = straight down), then swing it."""
+    rx, rz = shoulder(p) if leg[0] == "f" else hip_joint(p)
+    ry = (0.046 if leg[0] == "f" else 0.030) * (1 if leg.endswith("L") else -1)  # cat_anatomy shoulder / hip y
+    a, yaw = math.radians(angle), p["root"][3]
+    v = spin((length * math.cos(a), STAND_PAW_Y[leg] - ry, length * math.sin(a)), swing, yaw)
+    # the toe only pitches, so it follows the swing's share about the rig's side axis
+    set_paw(p, leg, rx + v[0], rz + v[2], pitch + _view(yaw)[3] * swing, y=ry + v[1], joint=spin(joint, swing, yaw))
+
+
+def _two_bone(a, ra: float, b, rb: float) -> tuple[float, float]:
+    """The point ra from a and rb from b, left of a -> b (straight line when out of reach)."""
+    dx, dz = b[0] - a[0], b[1] - a[1]
+    d = math.hypot(dx, dz)
+    x = (ra * ra - rb * rb + d * d) / (2.0 * d)
+    h = math.sqrt(max(0.0, ra * ra - x * x))
+    return a[0] + (dx * x - dz * h) / d, a[1] + (dz * x + dx * h) / d
+
+
+_ST = stand()
+STAND_PAW_Y = {leg: v[1] for leg, v in _ST["paws"].items()}
+VIEW0 = screen(*scruff(_ST), 0.0)  # the scruff on screen while standing: drag_lift raises it straight up from here
+HIND_PAW = (_ST["paws"]["hR"][0], _ST["paws"]["hR"][2])  # planted hind paws, XZ
+HIND_D0 = math.dist(hip_joint(_ST), HIND_PAW)
+FRONT0 = (math.degrees(math.atan2(_ST["paws"]["fR"][2] - shoulder(_ST)[1], _ST["paws"]["fR"][0] - shoulder(_ST)[0])),
+          math.dist((_ST["paws"]["fR"][0], _ST["paws"]["fR"][2]), shoulder(_ST)), _ST["joints"]["fR"], 0.0)
+
+HANG_YAW = -28.0  # the held cat turns toward the viewer: a screen swing then moves the forelegs sideways, not into the chest
+HANG_UP = 0.41  # scruff rise on screen, standing to hanging
+# limb hangs: angle, length, wrist / hock relative to the paw, toe pitch
+FRONT_HANG = (-55.0, 0.215, (-0.004, 0.0, 0.031), 72.0)  # ahead of the hip-parented elbow pole, or the elbow flips
+HIND_HANG = (-78.0, 0.255, (-0.030, 0.0, 0.065), 62.0)
+HANG_TAIL = [(10.0, 0.0), (6.0, 0.0), (-6.0, 0.0), (-26.0, 0.0), (-18.0, 0.0), (-22.0, 0.0)]
+TAIL_SHARE = (0.55, 0.12, 0.12, 0.12, 0.12, 0.12)  # how the tail's swing spreads down its bones
+LEG_SWING, TAIL_SWING = 27.0, 44.0
+
+
+def _hang_body() -> dict:
     p = stand()
-    sw = osc(t)
-    p["hips"] = (-0.01, 0.24, -82.0 + 5 * sw)
-    p["pelvis"] = 6.0
-    p["neck"] = (42.0, 0.0, 0.0)
-    p["head"] = (24.0, 14.0, 6 * sw)
-    sx, sz = shoulder(p)
-    hx, hz = hip_joint(p)
-    for leg in ("fL", "fR"):
-        set_paw(p, leg, sx + 0.125 + 0.012 * sw, sz - 0.10, pitch=60.0, joint=(-0.01, 0.0, 0.02))
-    for leg in ("hL", "hR"):
-        set_paw(p, leg, hx + 0.04 - 0.01 * sw, hz - 0.2, pitch=70.0, joint=(-0.02, 0.0, 0.05))
-    p["tail"] = [(48.0, 8 * sw), (8.0, 6 * sw), (4.0, 4 * sw), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
-    p["ears"] = 0.6
-    p["root"] = (0.0, 0.1, 0.0, -10.0)
-    p["fur_lag"] = (0.0, -0.10 * math.cos(2 * math.pi * t), 0.0)
+    p["root"] = (0.0, 0.0, 0.0, HANG_YAW)
+    p["hips"] = (0.0, 0.0, -78.0)
+    p["pelvis"] = -8.0
+    p["spine"] = [(-3.0, 0.0), (-3.0, 0.0), (-2.0, 0.0)]
+    p["neck"] = (52.0, 0.0, 0.0)
+    p["head"] = (36.0, 0.0, 0.0)
+    p["ears"] = 0.35
+    p["tail"] = list(HANG_TAIL)
     p["ground"] = False
     return p
+
+
+def _hang_forelegs(p: dict, w: float = 1.0, swing: float = 0.0) -> None:
+    """Forelegs dangle from the shoulders, reaching forward as the chest turns vertical; w blends from the planted paws."""
+    c = max(0.0, min(1.0, -(p["hips"][2] + sum(pt for pt, _ in p["spine"])) / 86.0))
+    q = {**p, "paws": dict(p["paws"]), "joints": dict(p["joints"])}
+    for leg in ("fL", "fR"):
+        dangle(q, leg, *blend(FRONT0, FRONT_HANG, c)[:2], blend(FRONT0[2], FRONT_HANG[2], w),
+               FRONT_HANG[3] * w, swing)
+        p["paws"][leg] = blend(_ST["paws"][leg], q["paws"][leg], w)
+        p["joints"][leg] = q["joints"][leg]
+
+
+def hang(s: float = 0.0) -> dict:
+    """Held up by the scruff; s in [-1, 1] trails the legs and tail toward screen +-x (the app swings the body)."""
+    p = _hang_body()
+    hold(p, VIEW0[0], VIEW0[1] + HANG_UP)
+    _hang_forelegs(p, swing=LEG_SWING * s)
+    for leg in ("hL", "hR"):
+        dangle(p, leg, *HIND_HANG, swing=LEG_SWING * s)
+    rx, ry, kx, ky, _ = _view(HANG_YAW)
+    p["tail"] = [(pt + ky * w * TAIL_SWING * s, yw - kx * w * TAIL_SWING * s) for (pt, yw), w in zip(HANG_TAIL, TAIL_SHARE)]
+    p["fur_lag"] = (0.10 * s * rx, 0.10 * s * ry, 0.0)
+    return p
+
+
+P_OFF = 0.62  # lift progress where the hind paws leave the floor
+LIFT_BEND = 0.34  # the scruff rises slower at first, so the hind paws can stay down until P_OFF
+HIND_D_OFF = 0.272  # hip joint to planted hind paw as they let go: nearly straight legs
+
+
+def _rise(p: float) -> float:
+    return HANG_UP * (p + LIFT_BEND * p * (p - 1.0))
+
+
+def _planted(p: float) -> dict:
+    """Lift with the hind paws still down: the body pivots up about them, the forepaws come off and dangle."""
+    u = p / P_OFF
+    q = stand()
+    q["spine"] = [(-2.0 * u, 0.0), (-2.0 * u, 0.0), (-1.0 * u, 0.0)]
+    q["neck"] = (-2.0 + 32.0 * u, 0.0, 0.0)
+    q["head"] = (3.0 + 17.0 * u, 0.0, 0.0)
+    q["ears"] = 0.2 * u
+    q["hips"] = (0.0, 0.0, 0.0)
+    v = _sub(scruff(q), hip_joint(q))  # hip joint to scruff, body unpitched
+    s = _unscreen(VIEW0[0], VIEW0[1] + _rise(p), 0.0)
+    d = HIND_D0 + (HIND_D_OFF - HIND_D0) * u
+    hj = _two_bone(HIND_PAW, d, s, math.hypot(*v))  # hip joint: on its leg's reach around the paw, its body's around the scruff
+    a = math.degrees(math.atan2(v[1], v[0]) - math.atan2(s[1] - hj[1], s[0] - hj[0]))
+    q["hips"] = (0.0, 0.0, a)
+    hold(q, VIEW0[0], VIEW0[1] + _rise(p))
+    st = q["tail"][0][0]
+    q["tail"][0] = (st - a, 0.0)  # the tail keeps its standing sweep instead of dropping onto the floor
+    leg_dir = _sub(hip_joint(q), HIND_PAW)
+    n = math.hypot(*leg_dir)
+    for leg in ("hL", "hR"):  # straightening legs: the hock comes onto the paw-to-hip line
+        hock = (0.066 * leg_dir[0] / n - 0.012 * leg_dir[1] / n, 0.0, 0.066 * leg_dir[1] / n + 0.012 * leg_dir[0] / n)
+        q["joints"][leg] = blend(_ST["joints"][leg], hock, u)
+    _hang_forelegs(q, ease(min(1.0, p / 0.16)))
+    return q
+
+
+def _lifted(p: float) -> dict:
+    """Off the floor: the body swings in under the hand and turns to the viewer, the hind legs hang."""
+    v = (p - P_OFF) / (1.0 - P_OFF)
+    k = ease(v)
+    off = _planted(P_OFF)
+    q = blend(off, _hang_body(), k)
+    hold(q, VIEW0[0], VIEW0[1] + _rise(p))
+    hj = hip_joint(off)
+    a0 = math.degrees(math.atan2(HIND_PAW[1] - hj[1], HIND_PAW[0] - hj[0]))
+    d0 = math.dist(HIND_PAW, hj)
+    for leg in ("hL", "hR"):
+        dangle(q, leg, a0 + (HIND_HANG[0] - a0) * k, d0 + (HIND_HANG[1] - d0) * k,
+               blend(off["joints"][leg], HIND_HANG[2], k), HIND_HANG[3] * k)
+    _hang_forelegs(q)
+    q["ground"] = False
+    return q
+
+
+N_LIFT, N_HANG = 49, 33
+
+
+def a_drag_lift(t):
+    """Not played in time: the app shows frame i for lift progress p = i / 48 (0 standing, 1 hanging = dragged frame 16)."""
+    p = t * N_LIFT / (N_LIFT - 1)
+    if p < 1e-9:
+        return stand()
+    if p > 1.0 - 1e-9:
+        return hang()
+    return _planted(p) if p <= P_OFF else _lifted(p)
+
+
+def a_dragged(t):
+    """Not played in time: frame j is the limbs' swing lag s = (j - 16) / 16 while the app swings the sprite."""
+    s = (t * N_HANG - (N_HANG - 1) / 2) / ((N_HANG - 1) / 2)
+    return hang(0.0 if abs(s) < 1e-9 else s)
 
 
 def a_taskbar_rest(t):
@@ -630,7 +817,8 @@ ANIMS: dict[str, tuple[int, callable]] = {
     "jump": (144, a_jump),
     "sleep": (270, a_sleep),
     "groom": (144, a_groom),
-    "dragged": (77, a_dragged),
+    "dragged": (N_HANG, a_dragged),
+    "drag_lift": (N_LIFT, a_drag_lift),
     "taskbar_rest": (227, a_taskbar_rest),
     "edge_peek": (157, a_edge_peek),
     "corner_stretch": (202, a_corner_stretch),
@@ -676,7 +864,7 @@ LEADS: dict[str, tuple[callable, int, bool]] = {
     "click_belly_roll": (loaf, 22, False),
     "climb_edge": (stand, 56, True),
 }
-MOVING_LEADS = {"walk": 32, "trot_run": 28, "dragged": 26}  # blended in while already walking or dangling
+MOVING_LEADS = {"walk": 32, "trot_run": 28}  # blended in while already walking
 
 # What the rest pose needs so props arrive instead of popping up.
 _APPROACH = {
@@ -738,9 +926,9 @@ N_LIE, N_TURN_STAND, N_TURN_SIT, N_DROP = 80, 44, 34, 18
 
 
 def a_dragged_out(t):
-    """Let go: from dangling to the nose-down fall, which brain.py starts at frame 84 of the jump and speeds up."""
+    """Let go: from the still hang to the nose-down fall, which brain.py starts at frame 84 of the jump and speeds up."""
     s = t * N_DROP / (N_DROP - 1)
-    return blend(a_dragged(0.0), a_jump((84 + 4 * s) / 144), ease(s))
+    return blend(hang(), a_jump((84 + 4 * s) / 144), ease(s))
 
 
 TRANSITIONS: dict[str, tuple[int, callable]] = {
@@ -752,15 +940,14 @@ TRANSITIONS: dict[str, tuple[int, callable]] = {
 for _name, _m in MOVING_LEADS.items():
     _n, _fn = ANIMS[_name]
     TRANSITIONS[f"{_name}_in"] = (_m, lambda t, m=_m, n=_n, fn=_fn: blend(stand(), fn(t * m / n), ease(t)))
-    if _name != "dragged":
-        TRANSITIONS[f"{_name}_out"] = (_m, lambda t, m=_m, n=_n, fn=_fn: blend(fn(t * m / n), stand(), ease(t + 1.0 / m)))
+    TRANSITIONS[f"{_name}_out"] = (_m, lambda t, m=_m, n=_n, fn=_fn: blend(fn(t * m / n), stand(), ease(t + 1.0 / m)))
 for _name, (_, _m, _moving) in LEADS.items():
     TRANSITIONS[f"{_name}_in"] = (_m, lambda t, name=_name, m=_m: _lead(name, (t * m + 1.0) / (m + 1.0), 1))
     if _moving:  # the others leave by playing the entrance backwards
         TRANSITIONS[f"{_name}_out"] = (_m, lambda t, name=_name, m=_m: _lead(name, 1.0 - (t * m + 1.0) / (m + 1.0), -1))
 
 
-RIG_REV = 2  # bump when rig, shape, fur, props or light change: renders are cached by pose
+RIG_REV = 3  # bump when rig, shape, fur, props, light or camera change: renders are cached by pose
 
 
 def _rounded(v):

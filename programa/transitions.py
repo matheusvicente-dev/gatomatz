@@ -29,6 +29,11 @@ _HOME: dict[str, str] = {
 }
 _STILL = frozenset({"idle_sit", "taskbar_rest"})  # never far from their rest pose, so they can be left at any frame
 _HELD = frozenset({"drag_lift", "dragged"})  # one pose axis the brain moves along with the cursor
+_DIRECT = {  # goes on from the end of the first animation's loop to the second one, without a rest pose between them
+    ("climb_edge", "hang_top"): "hang_top_in",
+    ("hunt_wiggle", "jump"): "hunt_pounce_in",
+    ("sleep", "wake_yawn"): None,
+}
 _FALL_LEADS = {"dragged_out": 88, "hang_top_out": 90}  # clips played while already falling, and the jump frame they end at
 CUT_FADE_SEC = 0.12
 SEAM_FADE_SEC = 0.025  # between nearly equal poses: both nose-on halves of a turn, or any two moments of dangling
@@ -47,6 +52,12 @@ def _clip_frames(name: str, facing: str, backwards: bool = False) -> list[Frame]
     count = TRANSITION_FRAME_COUNTS.get(name) or ANIM_FRAME_COUNTS[name]
     frames = [(name, i, facing) for i in range(count)]
     return frames[::-1] if backwards else frames
+
+
+def _rest_of_loop(anim: str, idx: int, side: str) -> list[Frame]:
+    """From frame ``idx`` to the loop's seam; a loop that has just restarted steps back."""
+    loop = _clip_frames(anim, side)
+    return loop[idx + 1 :] if idx > 8 else loop[:idx][::-1]
 
 
 class Transitions:
@@ -122,10 +133,12 @@ class Transitions:
                 self._cut = 8 < self._shown[1] < ANIM_FRAME_COUNTS[old_anim] - 8  # lets go as a swing ends, if it can
                 self._clips.append(_Clip(_clip_frames("hang_top_out", facing), STAND, facing))
             return
-        if old_anim == "climb_edge" and anim == "hang_top" and not self._clips:
-            self._pos = 0.5  # from the wall straight to the top, at the end of the climbing cycle
-            frames = _clip_frames(old_anim, side)[self._shown[1] + 1 :] + _clip_frames("hang_top_in", side)
-            self._clips.append(_Clip(frames, STAND, side))
+        if (old_anim, anim) in _DIRECT and side == facing and not self._clips:
+            lead = _DIRECT[old_anim, anim]
+            self._pos = 0.5
+            frames = _rest_of_loop(old_anim, self._shown[1], side) + (_clip_frames(lead, side) if lead else [])
+            if frames:
+                self._clips.append(_Clip(frames, _HOME[anim], side))
             return
 
         if self._clips:
@@ -175,7 +188,7 @@ class Transitions:
         shown, idx, _ = self._shown
         if shown == f"{anim}_out":
             frames = _clip_frames(shown, side)[idx + 1 :]
-        elif anim == "jump" and idx >= ANIM_FRAME_COUNTS[anim] - 8:
+        elif anim in ("jump", "wake_yawn") and idx >= ANIM_FRAME_COUNTS[anim] - 8:  # they end in a rest pose
             return
         elif anim in _HELD:  # set down: the lift played back from where it is, two frames a tick like brain.LIFT_SEC
             self._cut = shown != "drag_lift"  # legs still trailing on the "dragged" axis
@@ -185,8 +198,7 @@ class Transitions:
             self._cut = True
             return
         else:
-            loop = _clip_frames(anim, side)
-            rest = loop[idx + 1 :] if idx > 8 else loop[:idx][::-1]  # a loop that has just restarted steps back
+            rest = _rest_of_loop(anim, idx, side)
             if self.brain.reacting and len(rest) > 20:
                 self._cut = True
                 return

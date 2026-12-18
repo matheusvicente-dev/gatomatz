@@ -9,6 +9,7 @@ import random
 from sprites import (
     ANIM_FRAME_COUNTS,
     DRAG_LIFT_PIVOTS,
+    EDGE_HIDE_HEAD_X,
     FLOOR_Y_RATIO,
     HANG_CENTRE_OF_MASS,
     HANG_TOP_GRIP_Y,
@@ -56,15 +57,25 @@ _LINEAR_MOVE_PHASES: frozenset[str] = frozenset(
         "edge_react_return",
         "scratch_edge_approach",
         "scratch_edge_return",
+        "edge_hide_approach",
+        "edge_hide_return",
     )
 )
 
 _HORIZONTAL_LOCOMOTION_PHASES: frozenset[str] = _LINEAR_MOVE_PHASES | frozenset(
-    ("jump_to_desktop", "jump_to_taskbar")
+    ("jump_to_desktop", "jump_to_taskbar", "pounce")
 )
+_OFFSCREEN_PHASES = frozenset({"edge_hide_approach", "edge_hide", "edge_hide_return"})
+# Off the floor or behind the screen edge, where a reaction pose would not fit.
+_BUSY_PHASES = _OFFSCREEN_PHASES | {"desktop_climb", "desktop_hang_top", "pounce"}
 
 VALID_MODES: tuple[str, ...] = ("roam_all", "taskbar_only")
 Ledge = tuple[int, int, int, int]  # top edge of an open app window: left, right, y, window handle
+HUNT_CHANCE = 0.5  # of going after a restless pointer in reach, whenever the cat picks something to do on the floor
+HUNT_COOLDOWN_SEC = 30.0
+HUNT_NEAR, HUNT_FAR, HUNT_HIGH = 0.7, 3.2, 1.6  # reach sideways and above the floor, in sprites
+PREY_RESTS_SEC = 2.0  # a pointer that has not moved for this long is no prey
+PEEK_SLIDE_SEC = 0.35  # sliding the head out from behind the screen edge, and back
 WINDOW_CHANCE = 0.6  # leaps off the floor that aim at an open window, when there is one to stand on
 HANG_CHANCE = 0.45  # climbs that go all the way up, to hang from the top of the screen
 HOVER_COOLDOWN_SEC = 1.6
@@ -77,7 +88,7 @@ CLIMB_SPEED = 70.0
 EASE_RAMP_FRACTION = 0.18
 
 # Play once and hold the last frame; every other animation loops.
-_ONE_SHOT_ANIMS = frozenset({"corner_stretch", "edge_react", "fall_twist"})
+_ONE_SHOT_ANIMS = frozenset({"corner_stretch", "edge_react", "fall_twist", "wake_yawn"})
 
 # Ground covered by one gait cycle, in sprite widths: stride / duty / ORTHO_SCALE (estudio-3d/anims.py, cat_anatomy.py).
 _CYCLE_LENGTH: dict[str, float] = {"walk": 0.17 / 0.58 / 0.92, "trot_run": 0.20 / 0.45 / 0.92}
@@ -321,6 +332,8 @@ class CatBrain:
                 "scratch_edge",
                 "play_yarn",
                 "chase_butterfly",
+                "box_sit",
+                "edge_hide",
                 "jump_to_desktop",
                 "jump_to_desktop",
             ),
@@ -380,6 +393,8 @@ class CatBrain:
         self._hand_v = (0.0, 0.0)  # smoothed cursor velocity while held
         self._shakes, self._shake_side = 0.0, 0.0
         self._dizzy = False  # shows once the cat is back on its paws
+        self._mouse, self._mouse_still = (-1e6, -1e6), PREY_RESTS_SEC  # pointer, and seconds since it moved
+        self._hunt_cooldown = 0.0
         self._ledges: tuple[Ledge, ...] = ()  # highest first
         self._window: Ledge | None = None  # the one under the paws
         self._leap_window: Ledge | None = None  # the one a leap is heading for
@@ -447,6 +462,8 @@ class CatBrain:
 
     def _clamp_wall_x(self, val: float) -> float:
         """Like _clamp_x, but lets the transparent margin of a pose at the wall hang off the screen (climbing hangs furthest)."""
+        if self._auto_phase in _OFFSCREEN_PHASES:
+            return max(-float(self.sprite_w), min(float(self.metrics.screen_w), float(val)))
         return max(self._wall_x("climb_edge", side="left"), min(self._wall_x("climb_edge", side="right"), float(val)))
 
     def _clamp_pos(self) -> None:
@@ -491,7 +508,8 @@ class CatBrain:
 
     def update_window_ledges(self, ledges: tuple[Ledge, ...]) -> None:
         """Refresh the open windows; one that moved, or was minimised, closed or covered, drops the cat on it."""
-        self._ledges = ledges
+        highest = self._clamp_y(-math.inf) + self._ground_px()  # any higher and the sprite would not go up far enough
+        self._ledges = ledges = tuple(s for s in ledges if s[2] >= highest)
         if self._window is None or self.airborne:
             return
         self._window = next((s for s in ledges if s[2:] == self._window[2:] and self._is_over(s, self.x)), None)
@@ -679,6 +697,7 @@ class CatBrain:
                 self._fall_vy = 0.0
                 self._dizzy = False
             self._window = None
+            self._come_out()
             self._move_start_x = self.x
             self._move_start_y = self.y
             self._move_target_x = self.x
@@ -713,6 +732,7 @@ class CatBrain:
     def on_summon(self, target_x: int | None = None, target_y: int | None = None) -> None:
         """Bring the cat to a welcoming pose and clamp/move inside screen bounds."""
         self.summoned = True
+        self._come_out()
         if target_x is not None or target_y is not None:
             self._window = None
         if target_x is not None:
@@ -735,6 +755,50 @@ class CatBrain:
         self._set_bubble("Oi! Me chamou?", 1.8)
         self._emit_particles(_INTERACTION_SPECS["click_meow"][2] + (("heart", 0.88, 0.70, 5.0, -9.0, 1.35, None),))
 
+    def _come_out(self) -> None:
+        """Called while hiding behind the screen edge: _clamp_pos may bring the cat back at once."""
+        if self._auto_phase in _OFFSCREEN_PHASES:
+            self._auto_phase = "taskbar_sit"
+
+    def update_cursor(self, x: int, y: int) -> None:
+        """Where the pointer is, which a bored cat may hunt."""
+        if math.dist(self._mouse, (x, y)) > 3.0:
+            self._mouse, self._mouse_still = (x, y), 0.0
+
+    def _prey_dx(self) -> float | None:
+        """Sideways distance to the pointer, if a leap from the floor can reach it."""
+        dx = self._mouse[0] - (self.x + 0.5 * self.sprite_w)
+        up = self.y + self._ground_px() - self._mouse[1]
+        in_reach = HUNT_NEAR * self.sprite_w <= abs(dx) <= HUNT_FAR * self.sprite_w and -20.0 <= up <= HUNT_HIGH * self.sprite_h
+        return dx if in_reach else None
+
+    def _pounce(self) -> None:
+        """Leap out of the stalking crouch to come down with the paws on the pointer; give up if it got away."""
+        dx = self._prey_dx()
+        if dx is None or (dx > 0.0) != (self.facing == "right"):
+            self._enter_taskbar_sit()
+            return
+        self._move_start_x, self._move_start_y = self.x, self.y
+        self._move_target_x = self._clamp_x(self._mouse[0] - self.sprite_w * (0.72 if dx > 0.0 else 0.28))
+        self._move_target_y = self._floor_y_for_x(self._move_target_x)
+        up = self.y + self._ground_px() - self._mouse[1]
+        clear = max(30.0, min(260.0, up - 0.35 * self.sprite_h))
+        self._jump_plan = _plan_jump(self.y, self._move_target_y, clear)
+        self._auto_phase = "pounce"
+        self._phase_duration = _jump_total_sec(self._jump_plan)
+        self._phase_timer = self._phase_duration - JUMP_CROUCH_SEC  # transitions.py plays hunt_pounce_in for the crouch
+        self._set_anim("jump")
+        self._jump_frame = _jump_frame_at(1.0)
+
+    def _land_pounce(self) -> None:
+        self.x, self.y = self._move_target_x, self._move_target_y
+        paws = self.x + self.sprite_w * (0.72 if self.facing == "right" else 0.28)
+        caught = abs(self._mouse[0] - paws) <= 0.35 * self.sprite_w
+        self._enter_taskbar_sit(1.3)
+        self._set_bubble("Peguei!" if caught else "Quase...", 1.2)
+        if caught:
+            self._emit_particles(_KNEAD_HEARTS)
+
     def on_hover_enter(self, mouse_x: int, mouse_y: int) -> str:
         """Face cursor and trigger a non-repeating hover reaction when off cooldown."""
         self.on_hover_move(mouse_x, mouse_y)
@@ -742,7 +806,7 @@ class CatBrain:
             self._dragging
             or self._hover_cooldown > 0.0
             or self._override_kind in ("click", "fall", "taskbar_hop")
-            or self._auto_phase in ("desktop_climb", "desktop_hang_top")  # hanging on the screen edge, where a reaction pose would be cut
+            or self._auto_phase in _BUSY_PHASES  # hanging on the screen edge, where a reaction pose would be cut
         ):
             return self._last_hover_kind
 
@@ -765,8 +829,7 @@ class CatBrain:
     def on_click(self, mouse_x: int, mouse_y: int) -> str:
         """Immediately trigger a shuffled non-repeating click interaction."""
         answering = self._override_kind == "click" and (self._held or self.y < self._hop_base_y - 3.0)
-        climbing = self._auto_phase in ("desktop_climb", "desktop_hang_top")
-        if answering or climbing or self._override_kind in ("fall", "taskbar_hop"):  # on its way to a pose, or off the floor
+        if answering or self._auto_phase in _BUSY_PHASES or self._override_kind in ("fall", "taskbar_hop"):  # on its way to a pose, or off the floor
             return self._click_bag._last or CLICK_INTERACTIONS[0]
         self._face_toward(float(mouse_x))
         chosen = self._click_bag.next()
@@ -1261,6 +1324,25 @@ class CatBrain:
             )
         )
 
+    def _start_edge_hide(self) -> None:
+        """Walk off the screen, to peek back in from behind its edge."""
+        self._edge_side = self._pick_edge_side()
+        self._edge_was_desktop = False
+        self._settle_on_floor()
+        self._auto_phase = "edge_hide_approach"  # lets the walk leave the screen
+        off = -self.sprite_w if self._edge_side == "left" else self.metrics.screen_w
+        self._start_linear_move("edge_hide_approach", "walk", off, self.y, TASKBAR_WALK_SPEED)
+
+    def _enter_edge_hide_pose(self) -> None:
+        self.facing = "right" if self._edge_side == "left" else "left"
+        self._enter_pose("edge_hide", "edge_hide", self._rng.randint(1, 2) * ANIM_FRAME_COUNTS["edge_hide"] / MASTER_FPS, bubble="Psiu...")
+
+    def _peek_x(self, elapsed: float) -> float:
+        """Sprite x while peeking: the head slides out from behind the screen edge, and back in before the pose ends."""
+        out = max(0.0, min(1.0, elapsed / PEEK_SLIDE_SEC, (self._phase_duration - elapsed) / PEEK_SLIDE_SEC))
+        hidden = _lerp(0.88, EDGE_HIDE_HEAD_X, out * out * (3.0 - 2.0 * out)) * self.sprite_w
+        return -hidden if self._edge_side == "left" else self.metrics.screen_w - self.sprite_w + hidden
+
     def _enter_play_yarn(self, on_desktop: bool = False) -> None:
         if self.mode == "taskbar_only":
             on_desktop = False
@@ -1458,6 +1540,20 @@ class CatBrain:
             self._enter_stationary_pose()
             return
 
+        if self.x != self._clamp_x(self.x):  # still against the wall after a reaction: first make room for what comes next
+            self._edge_side = "left" if self.x < 0.0 else "right"
+            self._edge_was_desktop = False
+            self._walk_back_inward("edge_react_return", False)
+            return
+
+        prey = self._prey_dx() if self._mouse_still < PREY_RESTS_SEC and self._hunt_cooldown <= 0.0 else None
+        if prey is not None and self._rng.random() < HUNT_CHANCE:
+            self._hunt_cooldown = HUNT_COOLDOWN_SEC
+            self._face_for_dx(prey)
+            loops = self._rng.randint(1, 2)
+            self._enter_pose("taskbar_hunt", "hunt_wiggle", loops * ANIM_FRAME_COUNTS["hunt_wiggle"] / MASTER_FPS)
+            return
+
         if self._rng.random() < 0.55:
             action = self._taskbar_action_bag.next()
             if action == "jump_to_desktop" and self.mode != "roam_all":
@@ -1482,6 +1578,13 @@ class CatBrain:
                 return
             if action == "chase_butterfly":
                 self._enter_chase_butterfly(on_desktop=False)
+                return
+            if action == "edge_hide":
+                self._start_edge_hide()
+                return
+            if action == "box_sit":
+                loops = self._rng.randint(2, 4)
+                self._enter_pose("taskbar_box", "box_sit", loops * ANIM_FRAME_COUNTS["box_sit"] / MASTER_FPS, bubble="Caixa!")
                 return
             self._start_taskbar_walk()
             return
@@ -1528,15 +1631,27 @@ class CatBrain:
             "taskbar_rest",
             "taskbar_groom",
             "taskbar_loaf_knead",
-            "taskbar_sleep",
+            "taskbar_stretch",
         ):
             self._pick_taskbar_idle_or_action()
+        elif self._auto_phase == "taskbar_sleep":
+            self._enter_pose("taskbar_wake", "wake_yawn", ANIM_FRAME_COUNTS["wake_yawn"] / MASTER_FPS, bubble="Uaaah~")
+        elif self._auto_phase == "taskbar_wake":
+            self._enter_pose("taskbar_stretch", "hover_stretch", ANIM_FRAME_COUNTS["hover_stretch"] / MASTER_FPS)
+        elif self._auto_phase == "taskbar_hunt":
+            self._pounce()
+        elif self._auto_phase == "pounce":
+            self._land_pounce()
+        elif self._auto_phase == "edge_hide_approach":
+            self._enter_edge_hide_pose()
+        elif self._auto_phase == "edge_hide":
+            self._walk_back_inward("edge_hide_return", False)
         elif self._auto_phase == "taskbar_walk":
             if self.mode == "roam_all" and self._rng.random() < 0.45:
                 self._start_jump_to_desktop()
             else:
                 self._enter_taskbar_sit()
-        elif self._auto_phase in ("taskbar_play_yarn", "taskbar_chase_butterfly", "taskbar_dizzy"):
+        elif self._auto_phase in ("taskbar_play_yarn", "taskbar_chase_butterfly", "taskbar_dizzy", "taskbar_box", "edge_hide_return"):
             self._enter_taskbar_sit()
         elif self._auto_phase == "edge_peek_approach":
             self._enter_edge_peek_pose()
@@ -1617,6 +1732,8 @@ class CatBrain:
     def _step_autonomous(self, dt: float) -> None:
         if self._phase_timer <= 0.0:
             self._advance_autonomous_phase()
+            if self._auto_phase == "pounce":
+                return  # takes off once transitions.py has played the crouch
 
         self._phase_timer -= dt
         linear_progress = 1.0 - max(0.0, self._phase_timer) / max(0.001, self._phase_duration)
@@ -1646,7 +1763,9 @@ class CatBrain:
             away = self._wall_x("hang_top_in") if self._to_the_top else self._wall_x("turn_stand", facing_wall=False)
             foot = self._wall_x("climb_edge_in") if linear_progress < 0.5 else away
             self.x = _lerp(foot, self._wall_x("climb_edge"), on_wall)
-        elif self._auto_phase in ("jump_to_desktop", "jump_to_taskbar"):
+        elif self._auto_phase == "edge_hide":
+            self.x = self._peek_x(linear_progress * self._phase_duration)
+        elif self._auto_phase in ("jump_to_desktop", "jump_to_taskbar", "pounce"):
             u, self.y, self._jump_frame = _jump_sample(linear_progress * self._phase_duration, self._jump_plan)
             self.x = _lerp(self._move_start_x, self._move_target_x, u)
         elif self._auto_phase == "taskbar_sleep":
@@ -1696,13 +1815,15 @@ class CatBrain:
         """
         dt = max(0.0, min(float(dt), 0.25))
         self._hover_cooldown = max(0.0, self._hover_cooldown - dt)
+        self._hunt_cooldown = max(0.0, self._hunt_cooldown - dt)
+        self._mouse_still += dt
 
         self._update_particles(dt, hold)
         if not self._dragging:
             self.tilt = math.copysign(max(0.0, abs(self.tilt) - TILT_SETTLE_DEG_PER_SEC * dt), self.tilt)
         self._held = hold
         if hold:
-            self._anim_time, self.frame_idx = 0.0, 0  # it starts once the pose is reached
+            self._anim_time, self.frame_idx = 0.0, self._jump_frame or 0  # it starts once the pose is reached
             self._follow_floor()
             self._clamp_pos()
             return self._snapshot()
@@ -1773,7 +1894,7 @@ class CatBrain:
             if self.mode == "taskbar_only" and not self.stationary:
                 self._edge_was_desktop = False
                 ledge_here = self._floor_y_for_x(self.x)
-                if self.y < ledge_here - 3.0 and not self._on_icon_perch:
+                if self.y < ledge_here - 3.0 and not self._on_icon_perch and self._auto_phase != "pounce":
                     self._start_fall()
                 elif (
                     self._auto_phase.startswith("desktop_")
@@ -1800,7 +1921,7 @@ class CatBrain:
             and self._override_kind is None
             and not self._edge_was_desktop
             and not self._auto_phase.startswith("desktop_")
-            and self._auto_phase not in ("jump_to_desktop", "jump_to_taskbar")
+            and self._auto_phase not in ("jump_to_desktop", "jump_to_taskbar", "pounce")
         ):
             over_icons = self._icon_zone_overlap_top(self.x) is not None
             desired_y = self._floor_y_for_x(self.x)

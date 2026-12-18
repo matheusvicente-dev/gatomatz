@@ -769,6 +769,7 @@ class TestCatBrainV2Contract(unittest.TestCase):
             self.assertEqual((after.x, after.y), parked_pos, "Stationary cat fell/drifted after drag release")
 
     def test_screen_geometry_states_reachable_and_600_ticks_in_bounds(self) -> None:
+        import brain
         from brain import CatBrain
         import sprites
 
@@ -785,8 +786,9 @@ class TestCatBrainV2Contract(unittest.TestCase):
             st = cat.tick(0.1)
             self.assertIn(st.anim, sprites.ANIMATION_KEYS)
             self.assertIn(st.facing, ("left", "right"))
-            self.assertGreaterEqual(st.x, paws - sprite_w - 1)
-            self.assertLessEqual(st.x, metrics.screen_w - paws + 1)
+            if cat._auto_phase not in brain._OFFSCREEN_PHASES:  # hides there on purpose
+                self.assertGreaterEqual(st.x, paws - sprite_w - 1)
+                self.assertLessEqual(st.x, metrics.screen_w - paws + 1)
             self.assertGreaterEqual(st.y, -round(sprites.HANG_TOP_GRIP_Y * sprite_h))  # hanging from the very top
             self.assertLessEqual(st.y, metrics.screen_h - ground_px)
             observed.add(st.anim)
@@ -870,6 +872,7 @@ class TestCatBrainV2Contract(unittest.TestCase):
                 prev_x = st.x
 
     def test_v5_new_behaviors_reachable_and_in_bounds(self) -> None:
+        import brain
         from brain import CatBrain
         import sprites
 
@@ -885,8 +888,9 @@ class TestCatBrainV2Contract(unittest.TestCase):
         wall_poses: set[str] = set()
         for _ in range(4500):
             st = cat.tick(0.1)
-            self.assertGreaterEqual(st.x, paws - sprite_w - 1)
-            self.assertLessEqual(st.x, metrics.screen_w - paws + 1)
+            if cat._auto_phase not in brain._OFFSCREEN_PHASES:  # hides there on purpose
+                self.assertGreaterEqual(st.x, paws - sprite_w - 1)
+                self.assertLessEqual(st.x, metrics.screen_w - paws + 1)
             self.assertGreaterEqual(st.y, -round(sprites.HANG_TOP_GRIP_Y * sprite_h))  # hanging from the very top
             self.assertLessEqual(st.y, metrics.screen_h - ground_px)
             observed.add(st.anim)
@@ -2060,6 +2064,85 @@ class TestFloorOnlyGravityAndCaptureFixes(unittest.TestCase):
                 self.assertLess(len(seen), 144 * 40, "never came down")
             order = list(dict.fromkeys(seen))
             self.assertEqual(order[order.index("hang_top_in"):][:4], ["hang_top_in", "hang_top", "hang_top_out", "jump"])
+
+    def _floor_cat(self, mode: str = "taskbar_only", x: float = 860.0):
+        import brain
+        from transitions import Transitions
+
+        cat = brain.CatBrain(self._make_metrics(), 196, 196)
+        cat.set_mode(mode)
+        cat.x, cat.facing = x, "right"
+        body = Transitions(cat)
+        for _ in range(10):
+            body.tick(1 / 144)
+        return cat, body
+
+    def _play_until_sitting(self, cat, body) -> list:
+        seen = []
+        while not seen or cat._auto_phase != "taskbar_sit" or body._clips:
+            seen.append(body.tick(1 / 144))
+            self.assertLess(len(seen), 144 * 60, "never finished")
+        return seen
+
+    def test_cat_stalks_a_restless_pointer_and_lands_on_it(self) -> None:
+        from unittest import mock
+
+        for mode in ("taskbar_only", "roam_all"):
+            for dx in (420, -420):
+                cat, body = self._floor_cat(mode)
+                pointer = (int(cat.x) + 98 + dx, 960)
+                cat.update_cursor(*pointer)
+                with mock.patch("brain.HUNT_CHANCE", 1.0):
+                    cat._pick_taskbar_idle_or_action()
+                self.assertEqual(cat.anim, "hunt_wiggle")
+                seen = self._play_until_sitting(cat, body)
+                order = list(dict.fromkeys(s.anim for s in seen))
+                self.assertEqual(order[order.index("hunt_wiggle"):][:3], ["hunt_wiggle", "hunt_pounce_in", "jump"])
+                first = next(s for s in seen if s.anim == "jump")
+                self.assertLessEqual(abs(first.frame_idx - 18), 3, "the leap does not follow from the crouch")
+                paws = cat.x + 196 * (0.72 if dx > 0 else 0.28)
+                self.assertLessEqual(abs(paws - pointer[0]), 2.0)
+                self.assertEqual(cat.y, cat._floor_y_for_x(cat.x))
+        cat, _ = self._floor_cat()
+        cat.update_cursor(int(cat.x) + 500, 100)  # far above the floor: out of reach
+        self.assertIsNone(cat._prey_dx())
+
+    def test_hiding_cat_shows_only_its_head_past_the_screen_edge(self) -> None:
+        import sprites
+
+        frames = sprites.build_all_sprites("large")["edge_hide"]
+        for x, side in ((200.0, "left"), (1500.0, "right")):
+            cat, body = self._floor_cat(x=x)
+            cat._start_edge_hide()
+            self.assertEqual(cat._edge_side, side)
+            showing = []
+            for st in self._play_until_sitting(cat, body):
+                if st.anim == "edge_hide":
+                    box = frames[st.facing][st.frame_idx].getchannel("A").point(lambda a: 255 * (a > 40)).getbbox()
+                    showing.append(st.x + box[2] if side == "left" else 1920 - (st.x + box[0]))
+            self.assertLessEqual(showing[0], 1, "pops up instead of sliding out")
+            self.assertLessEqual(showing[-1], 4)
+            self.assertTrue(15 <= max(showing) <= 60, max(showing))
+            self.assertLessEqual(max(abs(b - a) for a, b in zip(showing, showing[1:])), 4)
+            self.assertEqual(cat.x, cat._clamp_x(cat.x))
+
+    def test_waking_cat_yawns_and_stretches_and_the_box_is_climbed_in_and_out(self) -> None:
+        cat, body = self._floor_cat()
+        cat._enter_pose("taskbar_sleep", "sleep", 2.0)
+        order = list(dict.fromkeys(s.anim for s in self._play_until_stretched(cat, body)))
+        self.assertEqual(order[order.index("sleep"):][:2], ["sleep", "wake_yawn"])
+        self.assertIn("hover_stretch", order)
+        cat, body = self._floor_cat()
+        cat._enter_pose("taskbar_box", "box_sit", 2.0)
+        order = list(dict.fromkeys(s.anim for s in self._play_until_sitting(cat, body)))
+        self.assertEqual(order[order.index("box_sit_in"):][:3], ["box_sit_in", "box_sit", "box_sit_out"])
+
+    def _play_until_stretched(self, cat, body) -> list:
+        seen = []
+        while not seen or seen[-1].anim != "hover_stretch":
+            seen.append(body.tick(1 / 144))
+            self.assertLess(len(seen), 144 * 30, "never woke up")
+        return seen
 
     def test_held_cat_swings_under_the_cursor_and_settles(self) -> None:
         import math

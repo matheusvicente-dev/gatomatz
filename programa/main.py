@@ -860,6 +860,7 @@ class GatoMatzApp:
                 self.metrics.screen_w, self.metrics.screen_h
             )
             self.brain.update_taskbar_zones(tb_visible, tb_top, tb_zones)
+            self.brain.update_cursor(*self.root.winfo_pointerxy())
             if self.brain.uses_windows:
                 # Unless summoned the cat is drawn behind the windows: only edges with the desktop above them show it.
                 band = int(self.sprite_h * STANDING_HEIGHT)

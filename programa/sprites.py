@@ -32,6 +32,7 @@ DEFAULT_SIZE: str = "medium"
 GROUND_Y_RATIO: float = 0.95
 FLOOR_Y_RATIO: float = 0.9516  # lowest paw pixel; the camera is level, so all four paws stand on this row
 
+EDGE_HIDE_HEAD_X: float = 0.68  # of "edge_hide" only the head, from this column on, shows past the screen edge
 HANG_TOP_GRIP_Y: float = 0.0612  # front paws of "hang_top", which hold on to the top of the screen
 
 # Visible body (alpha > 40) of the poses that touch a screen edge: (first, last + 1) column over all their frames, as

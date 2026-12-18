@@ -795,6 +795,174 @@ def a_click_holy_blessing(t):
 
 
 # ---------------------------------------------------------------------------
+# Hunting the cursor, waking up with a yawn, hiding behind the screen edge
+# ---------------------------------------------------------------------------
+
+def _yaw_xy(x: float, y: float, deg: float) -> tuple[float, float]:
+    """Turn a floor point about the vertical axis like root yaw does (+ = toward +Y)."""
+    a = math.radians(deg)
+    return x * math.cos(a) - y * math.sin(a), x * math.sin(a) + y * math.cos(a)
+
+
+def _keyed(x: float, ts: tuple, vs: tuple) -> float:
+    """Smooth curve through keys, flat at both ends and never overshooting them (monotone cubic Hermite)."""
+    if x <= ts[0] or x >= ts[-1]:
+        return vs[0] if x <= ts[0] else vs[-1]
+    d = [(vs[k + 1] - vs[k]) / (ts[k + 1] - ts[k]) for k in range(len(ts) - 1)]
+    m = [0.0] + [0.0 if a * b <= 0.0 else 2.0 / (1.0 / a + 1.0 / b) for a, b in zip(d, d[1:])] + [0.0]
+    k = max(i for i in range(len(ts) - 1) if ts[i] <= x)
+    h = ts[k + 1] - ts[k]
+    s = (x - ts[k]) / h
+    return (vs[k] * (2 * s**3 - 3 * s**2 + 1) + m[k] * h * (s**3 - 2 * s**2 + s)
+            + vs[k + 1] * (3 * s**2 - 2 * s**3) + m[k + 1] * h * (s**3 - s**2))
+
+
+def _bump(t: float, centre: float, width: float) -> float:
+    """0 -> 1 -> 0 over [centre - width/2, centre + width/2]."""
+    return swell((t - centre) / width + 0.5)
+
+
+def stalk(t: float = 0.0) -> dict:
+    """Pre-pounce crouch: chest low, rump a little higher, hind feet gathered under, neck stretched out level."""
+    p = stand()
+    p["hips"] = (-0.140, 0.172, 6.0)  # weight back over the haunches: the paws keep their standing spots
+    p["spine"] = [(0.0, 0.0), (-2.0, 0.0), (-2.0, 0.0)]
+    p["neck"] = (26.0, 0.0, 0.0)
+    p["head"] = (-26.0, 0.0, 0.0)  # face level, locked on the target
+    for leg in ("fL", "fR"):
+        p["joints"][leg] = (-0.010, 0.0, 0.030)
+    for leg in ("hL", "hR"):
+        p["joints"][leg] = (-0.050, 0.0, 0.034)
+    p["tail"] = [(-22.0, 0.0), (-4.0, 0.0), (2.0, 0.0), (4.0, 0.0), (6.0, 0.0), (8.0, 0.0)]
+    p["ears"] = -0.35
+    return p
+
+
+N_HUNT, N_POUNCE = 160, 20
+
+
+def a_hunt_wiggle(t):
+    """Butt wiggle: the rump sways over treading hind feet, head and shoulders stay locked on the cursor.
+
+    Still at the loop seam: that is where the pounce (hunt_pounce_in) or the way out starts.
+    """
+    p = stalk()
+    env = ease(t / 0.22) * ease((1.0 - t) / 0.22)
+    s = math.sin(2 * math.pi * 3.5 * t)
+    yaw = 9.5 * env * s
+    hx, hz, hp = p["hips"]
+    p["hips"] = (hx, hz + 0.008 * env, hp)  # the rump rises while it wiggles
+    p["root"] = (0.0, 0.0, 0.0, yaw)
+    p["spine"][1] = (p["spine"][1][0], yaw)  # spine2 turns the front back: shoulders and head stay put
+    for leg in R.LEGS:  # every paw keeps its floor spot while the body turns over it
+        x, y, z, pitch = p["paws"][leg]
+        x, y = _yaw_xy(x, y, -yaw)
+        p["paws"][leg] = (x, y, z, pitch)
+    for leg, side in (("hL", 1.0), ("hR", -1.0)):  # the foot the rump swings away from treads
+        up = env * max(0.0, side * s) ** 2
+        x, y, z, _ = p["paws"][leg]
+        p["paws"][leg] = (x, y, z + 0.014 * up, 22.0 * up)
+    lag = 9.5 * env * math.sin(2 * math.pi * (3.5 * t - 0.12))
+    twitch = env * (0.6 * math.sin(2 * math.pi * 5.0 * t) + 0.4 * math.sin(2 * math.pi * 8.0 * t + 1.0))
+    p["tail"] = [(pt, -0.6 * lag * (1.0 - 0.25 * i)) for i, (pt, _) in enumerate(p["tail"][:4])] + [
+        (p["tail"][4][0] + 4.0 * twitch, 12.0 * twitch),
+        (p["tail"][5][0] + 8.0 * twitch, 22.0 * twitch),
+    ]
+    return p
+
+
+def a_hunt_pounce_in(t):
+    """From the still stalking crouch into the jump's take-off; the jump goes on from its frame 18 (phase 1.0)."""
+    u = t * N_POUNCE / (N_POUNCE - 1)
+    jf = 11.0 + 6.0 * u ** ((N_POUNCE - 1) / 6.0)  # ends at jump frame 17 at the jump's own speed
+    w, j = a_hunt_wiggle(0.0), a_jump(jf / 144.0)
+    p = blend(w, j, ease(u / 0.8))
+    k = ease((u - 0.45) / 0.4)  # hind feet stay on their spots until the push-off
+    for leg in ("hL", "hR"):
+        p["paws"][leg] = blend(w["paws"][leg], j["paws"][leg], k)
+    return p
+
+
+N_WAKE = 216
+# t, neck pitch, neck yaw, head pitch, head yaw, head roll, ears, eyes, mouth (first row = sleep_curl, last = loaf)
+_WAKE = (
+    (0.00, 38.0, 8.0, -22.0,   6.0, 16.0, 0.22, 0.00, 0.00),
+    (0.12, 12.0, 4.0,  -6.0,   2.0,  8.0, 0.08, 0.00, 0.00),
+    (0.20, -2.0, 0.0,   6.0,  -6.0,  3.0, 0.00, 0.45, 0.00),
+    (0.27, -6.0, 0.0,   4.0,  -8.0,  0.0, 0.05, 0.40, 0.00),
+    (0.35, -12.0, 0.0, -6.0,  -6.0,  0.0, 0.35, 0.00, 0.50),
+    (0.43, -16.0, 0.0, -14.0, -5.0,  2.0, 0.65, 0.00, 1.00),
+    (0.54, -15.0, 0.0, -12.0, -5.0,  3.0, 0.60, 0.00, 0.95),
+    (0.62, -8.0, 0.0,   6.0,  -8.0,  1.0, 0.20, 0.00, 0.00),
+    (0.73, -8.0, 0.0,  10.0, -10.0,  0.0, 0.00, 0.60, 0.00),
+    (0.92, -8.0, 0.0,  10.0, -10.0,  0.0, 0.00, 0.60, 0.00),
+    (1.00, -8.0, 0.0,  10.0, -10.0,  0.0, 0.00, 1.00, 0.00),
+)
+
+
+def a_wake_yawn(t):
+    """Waking from the curl: head up, sleepy eyes, one big yawn, a lip smack and a head shake, ending in the loaf."""
+    t *= N_WAKE / (N_WAKE - 1)  # the last frame is the loaf itself
+    a, b = sleep_curl(0.0), loaf()
+    p = blend(a, b, ease(t / 0.30))
+    ts = tuple(k[0] for k in _WAKE)
+    np_, ny, hp, hy, hr, ears, eyes, mouth = (_keyed(t, ts, tuple(k[c] for k in _WAKE)) for c in range(1, 9))
+    yaw = p["root"][3]
+    for leg, start in (("fR", 0.08), ("fL", 0.17)):  # forepaws step out of the curl, not slide
+        u = max(0.0, min(1.0, (t - start) / 0.13))
+        e, lift = ease(u), math.sin(math.pi * u)
+        (ax, ay), (bx, by) = _yaw_xy(*a["paws"][leg][:2], a["root"][3]), _yaw_xy(*b["paws"][leg][:2], b["root"][3])
+        x, y = _yaw_xy(ax + (bx - ax) * e, ay + (by - ay) * e, -yaw)
+        p["paws"][leg] = (x, y, a["paws"][leg][2] + 0.024 * lift, 20.0 * lift)
+        p["joints"][leg] = blend(a["joints"][leg], b["joints"][leg], e)
+    smack = _bump(t, 0.650, 0.040) + _bump(t, 0.700, 0.040)
+    u = max(0.0, min(1.0, (t - 0.73) / 0.19))
+    shake = math.sin(math.pi * u) ** 2
+    p["neck"] = (np_, ny, 0.0)
+    p["head"] = (hp + 3.0 * smack, hy + 8.0 * shake * math.sin(2 * math.pi * 2.5 * u + 0.6),
+                 hr + 20.0 * shake * math.sin(2 * math.pi * 2.5 * u))
+    p["ears"] = ears + 0.3 * shake
+    p["eyes"] = max(0.0, min(1.0, eyes * (1.0 - 0.9 * shake)))
+    p["mouth"] = max(0.0, mouth + 0.22 * smack)
+    return p
+
+
+def hide_crouch(t: float = 0.0) -> dict:
+    """Low, cautious crouch for peeking round a corner: weight back, neck stretched out low."""
+    p = stand()
+    p["hips"] = (-0.150, 0.195, 3.0)
+    p["neck"] = (18.0, 0.0, 0.0)
+    p["head"] = (-12.0, 8.0, 0.0)
+    for leg in ("fL", "fR"):
+        p["joints"][leg] = (-0.012, 0.0, 0.030)
+    for leg in ("hL", "hR"):
+        p["joints"][leg] = (-0.046, 0.0, 0.036)
+    p["tail"] = [(-16.0, 0.0), (-6.0, 0.0), (0.0, 0.0), (4.0, 0.0), (6.0, 0.0), (6.0, 0.0)]
+    p["ears"] = -0.2
+    return p
+
+
+N_HIDE = 200
+
+
+def a_edge_hide(t):
+    """Peeking round the screen edge: leans out, tilts its head at the user, flicks an ear, slow blink, pulls back."""
+    p = hide_crouch()
+    out = ease((t - 0.06) / 0.24) * ease((0.94 - t) / 0.24)
+    look = ease((t - 0.30) / 0.14) * ease((0.82 - t) / 0.14)
+    hx, hz, hp = p["hips"]
+    p["hips"] = (hx + 0.030 * out, hz - 0.006 * out + 0.0015 * osc(t), hp + 2.0 * out)  # paws stay, the body leans over them
+    p["spine"] = [(0.6 * osc(t), 0.0), (0.0, 0.0), (0.0, 0.0)]
+    p["neck"] = (18.0 + 8.0 * out, 0.0, 0.0)
+    tilt = 14.0 * _bump(t, 0.46, 0.22) - 9.0 * _bump(t, 0.68, 0.16)
+    p["head"] = (-12.0 - 8.0 * out, 8.0 + 16.0 * look, tilt)
+    p["ears"] = -0.2 + 0.45 * (_bump(t, 0.24, 0.07) + _bump(t, 0.80, 0.07))
+    p["eyes"] = 1.0 - swell((t - 0.50) / 0.20, 2)  # slow blink, the cat's "I trust you"
+    p["tail"] = [(pt, yw + 6.0 * osc(t, -0.1 * i)) for i, (pt, yw) in enumerate(p["tail"])]
+    return p
+
+
+# ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
 
@@ -835,6 +1003,9 @@ ANIMS: dict[str, tuple[int, callable]] = {
     "click_happy_hop": (87, a_click_happy_hop),
     "click_belly_roll": (224, a_click_belly_roll),
     "click_holy_blessing": (267, a_click_holy_blessing),
+    "hunt_wiggle": (N_HUNT, a_hunt_wiggle),
+    "wake_yawn": (N_WAKE, a_wake_yawn),
+    "edge_hide": (N_HIDE, a_edge_hide),
 }
 
 
@@ -863,6 +1034,8 @@ LEADS: dict[str, tuple[callable, int, bool]] = {
     "sleep": (loaf, 80, False),
     "click_belly_roll": (loaf, 22, False),
     "climb_edge": (stand, 56, True),
+    "hunt_wiggle": (stand, 28, False),
+    "edge_hide": (stand, 32, False),
 }
 MOVING_LEADS = {"walk": 32, "trot_run": 28}  # blended in while already walking
 
@@ -940,6 +1113,7 @@ TRANSITIONS: dict[str, tuple[int, callable]] = {
     "dragged_out": (N_DROP, a_dragged_out),
     "turn_stand": (N_TURN_STAND, lambda t: _turn(stand(), t * N_TURN_STAND / (N_TURN_STAND - 1), (("fR", 0.0, 0.4), ("hL", 0.2, 0.4), ("fL", 0.4, 0.4), ("hR", 0.6, 0.4)))),
     "turn_sit": (N_TURN_SIT, lambda t: _turn(sit(), t * N_TURN_SIT / (N_TURN_SIT - 1), (("fR", 0.05, 0.45), ("fL", 0.5, 0.45)))),
+    "hunt_pounce_in": (N_POUNCE, a_hunt_pounce_in),
 }
 for _name, _m in MOVING_LEADS.items():
     _n, _fn = ANIMS[_name]

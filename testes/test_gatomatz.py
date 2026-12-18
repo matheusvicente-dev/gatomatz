@@ -50,6 +50,13 @@ EXPECTED_ANIMATIONS = (
     "click_happy_hop",
     "click_belly_roll",
     "click_holy_blessing",
+    "hunt_wiggle",
+    "wake_yawn",
+    "edge_hide",
+    "fall_twist",
+    "dizzy",
+    "hang_top",
+    "box_sit",
 )
 
 EXPECTED_FRAME_COUNTS = {
@@ -80,6 +87,13 @@ EXPECTED_FRAME_COUNTS = {
     "click_happy_hop": 87,
     "click_belly_roll": 224,
     "click_holy_blessing": 267,
+    "hunt_wiggle": 160,
+    "wake_yawn": 216,
+    "edge_hide": 200,
+    "fall_twist": 72,
+    "dizzy": 192,
+    "hang_top": 200,
+    "box_sit": 192,
 }
 
 GROUNDED_ANIMATIONS = (
@@ -202,7 +216,7 @@ class TestSpritesContract(unittest.TestCase):
         import sprites
 
         self.assertEqual(set(sprites.ANIMATION_KEYS), set(EXPECTED_ANIMATIONS))
-        self.assertEqual(len(sprites.ANIMATION_KEYS), 27)
+        self.assertEqual(len(sprites.ANIMATION_KEYS), 34)
         self.assertEqual(sprites.ANIM_FRAME_COUNTS, EXPECTED_FRAME_COUNTS)
 
         target_px = sprites.SIZE_PRESETS["medium"]
@@ -1711,6 +1725,8 @@ class TestFloorOnlyGravityAndCaptureFixes(unittest.TestCase):
         ends |= {"idle_sit": ("sit", "sit"), "taskbar_rest": ("lie", "lie"), "jump": ("stand", "stand")}
         ends |= {"sit_transition": ("stand", "sit"), "lie_down": ("sit", "lie")}
         ends |= {"turn_stand": ("stand", "nose"), "turn_sit": ("sit", "nose"), "drag_lift": ("stand", "dragged@16"), "dragged_out": ("dragged@16", "jump@88")}
+        ends |= {"hunt_pounce_in": ("hunt_wiggle", "jump@18"), "hang_top_in": ("climb_edge", "hang_top")}
+        ends |= {"hang_top_out": ("hang_top", "jump@90"), "fall_twist": ("fall_twist", "jump@90"), "wake_yawn": ("sleep", "lie")}
         for clip in sprites.TRANSITION_FRAME_COUNTS:
             anim = clip.removesuffix("_in").removesuffix("_out")
             if clip not in ends and clip.endswith("_out"):

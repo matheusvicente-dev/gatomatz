@@ -162,7 +162,7 @@ JUMP_GRAVITY = 2400.0  # px/s^2: one gravity for every jump keeps hops and big l
 JUMP_CROUCH_SEC = 0.12  # coiled crouch before take-off (jump phase 0-1)
 JUMP_LAND_SEC = 0.24  # cushioned landing + settle (jump phase 6-8)
 
-LIFT_SEC = 0.17  # fastest lift from standing to hanging (and back): quick, yet no drag_lift pose is skipped
+LIFT_SEC = 0.22  # fastest lift from standing to hanging (and back): quick, yet no drag_lift pose is skipped
 HANG_FADE_SEC = 0.1  # swing and leg lag ease in once hanging, and out before the paws reach for the floor
 SWING_MAX = math.radians(35.0)
 SWING_DAMPING = 1.5  # 1/s: a few swings, then still

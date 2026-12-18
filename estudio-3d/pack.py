@@ -1,12 +1,14 @@
 """Turn estudio-3d/renders (cat3d.py anims) into the app's images: imagens/gato/<size>.zip and imagens/icone/gato.ico.
 
 Run with normal Python from anywhere: python estudio-3d/pack.py
+While the render is still going, --parcial packs a preview: missing frames repeat the nearest finished one.
 """
 
 from __future__ import annotations
 
 import io
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -16,17 +18,16 @@ from PIL import Image, ImageChops
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "programa"))
-from sprites import ANIM_FRAME_COUNTS, GROUND_Y_RATIO, PACK_DIR, SIZE_PRESETS, TRANSITION_FRAME_COUNTS, TRAY_ICON_PATH  # noqa: E402
+from sprites import ANIM_FRAME_COUNTS, FLOOR_Y_RATIO, PACK_DIR, SIZE_PRESETS, TRANSITION_FRAME_COUNTS, TRAY_ICON_PATH  # noqa: E402
 
 RENDERS = HERE / "renders"
 ALPHA_FLOOR = 8  # drops shadow-catcher noise that would cover the whole frame
 
 
 def edge_mask(res: int) -> Image.Image:
-    """Fades the ground shadow out before the frame's side and bottom edges, where it was cut in a straight line."""
+    """Fades the frame's sides out and hides what is pressed into the floor (seen edge-on), like the fur of a rolling cat."""
     side = [min(1.0, (x + 0.5) / (0.06 * res), (res - x - 0.5) / (0.12 * res)) for x in range(res)]
-    fade = 0.025 * res  # the paws nearest the camera reach about this far below the ground line
-    down = [max(0.0, min(1.0, ((GROUND_Y_RATIO * res + 2 * fade) - y - 1.0) / fade)) for y in range(res)]
+    down = [float(y < math.ceil(FLOOR_Y_RATIO * res)) for y in range(res)]
     mask = Image.new("L", (res, res))
     mask.putdata([round(255 * side[x] * down[y]) for y in range(res) for x in range(res)])
     return mask
@@ -57,6 +58,9 @@ def main() -> None:
     for anim, count in (ANIM_FRAME_COUNTS | TRANSITION_FRAME_COUNTS).items():
         recipes[anim] = json.loads((RENDERS / f"{anim}.frames.json").read_text())
         assert len(recipes[anim]) == count, f"{anim}: {len(recipes[anim])} frames baked, app expects {count}"
+        if "--parcial" in sys.argv:
+            done = [r for r in enumerate(recipes[anim]) if all((RENDERS / f"{k}.png").exists() for k in r[1][:2])]
+            recipes[anim] = [min(done, key=lambda r: abs(r[0] - i))[1] for i in range(count)]
     res = Image.open(RENDERS / f"{recipes['idle_sit'][0][0]}.png").width
     mask = edge_mask(res)
     floor = [round(max(0, a - ALPHA_FLOOR) * 255 / (255 - ALPHA_FLOOR)) for a in range(256)]  # ramp, not a cut: no outline

@@ -17,11 +17,12 @@ Frame = tuple[str, int, str]  # animation, frame, facing
 STAND, SIT, LIE = "stand", "sit", "lie"
 _HOME: dict[str, str] = {
     **dict.fromkeys(ANIM_FRAME_COUNTS, SIT),
-    **dict.fromkeys(("sleep", "taskbar_rest", "click_belly_roll"), LIE),
+    **dict.fromkeys(("sleep", "taskbar_rest", "click_belly_roll", "wake_yawn"), LIE),
     **dict.fromkeys(
         (
             "walk", "trot_run", "climb_edge", "jump", "dragged", "drag_lift", "edge_peek", "corner_stretch",
-            "edge_react", "scratch_edge", "play_yarn", "hover_stretch", "click_happy_hop",
+            "edge_react", "scratch_edge", "play_yarn", "hover_stretch", "click_happy_hop", "hunt_wiggle", "edge_hide",
+            "fall_twist", "dizzy", "hang_top", "box_sit",
         ),
         STAND,
     ),

@@ -17,6 +17,7 @@ import os
 import sys
 import time
 
+import bmesh
 import bpy
 import numpy as np
 from mathutils import Quaternion, Vector
@@ -744,6 +745,254 @@ def build_crucifix(mat) -> list[bpy.types.Object]:
     return objs
 
 
+def make_cardboard_materials() -> tuple[bpy.types.Material, bpy.types.Material, bpy.types.Material, bpy.types.Material]:
+    """Warm kraft brown corrugated cardboard Cycles materials (outer, inner, cut edge, packing tape)."""
+    def _kraft(name: str, col_a, col_b, rough_mid: float, bump_str: float, ao_dist: float):
+        mat = bpy.data.materials.new(name)
+        mat.use_nodes = True
+        nt = mat.node_tree
+        bsdf = nt.nodes["Principled BSDF"]
+        if "Specular IOR Level" in bsdf.inputs:
+            bsdf.inputs["Specular IOR Level"].default_value = 0.24
+        if "Sheen Weight" in bsdf.inputs:
+            bsdf.inputs["Sheen Weight"].default_value = 0.08
+
+        tc = nt.nodes.new("ShaderNodeTexCoord")
+
+        # Broad kraft paper tonal mottle + fine fibrous grain
+        n_broad = nt.nodes.new("ShaderNodeTexNoise")
+        n_broad.inputs["Scale"].default_value = 22.0
+        n_broad.inputs["Detail"].default_value = 4.0
+        n_broad.inputs["Roughness"].default_value = 0.65
+        nt.links.new(tc.outputs["Object"], n_broad.inputs["Vector"])
+
+        n_fine = nt.nodes.new("ShaderNodeTexNoise")
+        n_fine.inputs["Scale"].default_value = 185.0
+        n_fine.inputs["Detail"].default_value = 8.0
+        n_fine.inputs["Roughness"].default_value = 0.72
+        nt.links.new(tc.outputs["Object"], n_fine.inputs["Vector"])
+
+        # Subtle vertical corrugated flute ribs
+        wave = nt.nodes.new("ShaderNodeTexWave")
+        wave.wave_type = "BANDS"
+        wave.bands_direction = "X"
+        wave.wave_profile = "SIN"
+        wave.inputs["Scale"].default_value = 46.0
+        wave.inputs["Distortion"].default_value = 0.35
+        wave.inputs["Detail"].default_value = 2.0
+        nt.links.new(tc.outputs["Object"], wave.inputs["Vector"])
+
+        # Combine tonal mottle + slight flute tint
+        tone_fac = nt.nodes.new("ShaderNodeMath")
+        tone_fac.operation = "MULTIPLY_ADD"
+        nt.links.new(n_broad.outputs["Fac"], tone_fac.inputs[0])
+        tone_fac.inputs[1].default_value = 0.80
+        nt.links.new(wave.outputs["Fac"], tone_fac.inputs[2])  # will rescale below
+        tone_map = nt.nodes.new("ShaderNodeMapRange")
+        tone_map.inputs["From Min"].default_value, tone_map.inputs["From Max"].default_value = 0.25, 1.45
+        nt.links.new(tone_fac.outputs[0], tone_map.inputs["Value"])
+
+        mix_col = nt.nodes.new("ShaderNodeMix")
+        mix_col.data_type = "RGBA"
+        nt.links.new(tone_map.outputs["Result"], next(i for i in mix_col.inputs if i.name == "Factor" and i.type == "VALUE"))
+        rgba_in = [i for i in mix_col.inputs if i.type == "RGBA"]
+        rgba_in[0].default_value = col_a
+        rgba_in[1].default_value = col_b
+        base_col = next(o for o in mix_col.outputs if o.type == "RGBA")
+
+        # Crease AO + subtle bottom-edge wear darkening
+        ao = nt.nodes.new("ShaderNodeAmbientOcclusion")
+        ao.samples = 8
+        ao.only_local = True
+        ao.inputs["Distance"].default_value = ao_dist
+
+        sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+        nt.links.new(tc.outputs["Object"], sep.inputs[0])
+        z_wear = nt.nodes.new("ShaderNodeMapRange")
+        z_wear.inputs["From Min"].default_value, z_wear.inputs["From Max"].default_value = 0.0, 0.032
+        z_wear.inputs["To Min"].default_value, z_wear.inputs["To Max"].default_value = 0.84, 1.0
+        nt.links.new(sep.outputs["Z"], z_wear.inputs["Value"])
+
+        ao_map = nt.nodes.new("ShaderNodeMapRange")
+        ao_map.inputs["From Min"].default_value, ao_map.inputs["From Max"].default_value = 0.0, 1.0
+        ao_map.inputs["To Min"].default_value, ao_map.inputs["To Max"].default_value = 0.68, 1.0
+        nt.links.new(ao.outputs["AO"], ao_map.inputs["Value"])
+
+        wear_mul = nt.nodes.new("ShaderNodeMath")
+        wear_mul.operation = "MULTIPLY"
+        nt.links.new(ao_map.outputs["Result"], wear_mul.inputs[0])
+        nt.links.new(z_wear.outputs["Result"], wear_mul.inputs[1])
+
+        shade_col = nt.nodes.new("ShaderNodeMix")
+        shade_col.data_type, shade_col.blend_type = "RGBA", "MULTIPLY"
+        next(i for i in shade_col.inputs if i.name == "Factor" and i.type == "VALUE").default_value = 1.0
+        s_in = [i for i in shade_col.inputs if i.type == "RGBA"]
+        nt.links.new(base_col, s_in[0])
+        nt.links.new(wear_mul.outputs[0], s_in[1])
+        nt.links.new(next(o for o in shade_col.outputs if o.type == "RGBA"), bsdf.inputs["Base Color"])
+
+        # Matte paper roughness modulated slightly by fiber noise
+        r_map = nt.nodes.new("ShaderNodeMapRange")
+        r_map.inputs["From Min"].default_value, r_map.inputs["From Max"].default_value = 0.25, 0.75
+        r_map.inputs["To Min"].default_value, r_map.inputs["To Max"].default_value = rough_mid - 0.05, rough_mid + 0.06
+        nt.links.new(n_fine.outputs["Fac"], r_map.inputs["Value"])
+        nt.links.new(r_map.outputs["Result"], bsdf.inputs["Roughness"])
+
+        # Bump: subtle corrugated ridges + fine kraft fibers
+        bump_h = nt.nodes.new("ShaderNodeMath")
+        bump_h.operation = "MULTIPLY_ADD"
+        nt.links.new(wave.outputs["Fac"], bump_h.inputs[0])
+        bump_h.inputs[1].default_value = 0.38
+        nt.links.new(n_fine.outputs["Fac"], bump_h.inputs[2])
+
+        bump = nt.nodes.new("ShaderNodeBump")
+        bump.inputs["Strength"].default_value = bump_str
+        bump.inputs["Distance"].default_value = 0.0012
+        nt.links.new(bump_h.outputs[0], bump.inputs["Height"])
+        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+        return mat
+
+    outer = _kraft("box_outer", (0.245, 0.148, 0.070, 1.0), (0.345, 0.218, 0.108, 1.0), 0.82, 0.16, 0.050)
+    inner = _kraft("box_inner", (0.125, 0.072, 0.034, 1.0), (0.175, 0.105, 0.050, 1.0), 0.86, 0.14, 0.075)
+    edge = _kraft("box_edge", (0.155, 0.090, 0.042, 1.0), (0.215, 0.128, 0.060, 1.0), 0.90, 0.26, 0.035)
+    tape = make_simple_material("box_tape", (0.375, 0.260, 0.138, 1.0), rough=0.42)
+    tape_bsdf = tape.node_tree.nodes["Principled BSDF"]
+    if "Specular IOR Level" in tape_bsdf.inputs:
+        tape_bsdf.inputs["Specular IOR Level"].default_value = 0.45
+    return outer, inner, edge, tape
+
+
+BOX_LEN = 0.440
+BOX_WID = 0.330
+BOX_H = 0.282
+BOX_WALL = 0.005
+
+
+def _build_cardboard_box() -> bpy.types.Object:
+    """Open-top corrugated cardboard box with 4 asymmetric folded flaps; origin at bottom-center (z=0)."""
+    mats = make_cardboard_materials()
+    hx, hy, H, T = BOX_LEN * 0.5, BOX_WID * 0.5, BOX_H, BOX_WALL
+    ix, iy = hx - T, hy - T
+
+    bm = bmesh.new()
+
+    def _add_face(verts, mat_idx):
+        f = bm.faces.new(verts)
+        f.material_index = mat_idx
+        f.smooth = False
+        return f
+
+    # 16-vertex watertight shell: z=0 bottom face, z=T inner floor, z=H top rim (zero overlapping faces)
+    vo_b = [bm.verts.new(c) for c in ((-hx, -hy, 0.0), (hx, -hy, 0.0), (hx, hy, 0.0), (-hx, hy, 0.0))]
+    vo_t = [bm.verts.new(c) for c in ((-hx, -hy, H), (hx, -hy, H), (hx, hy, H), (-hx, hy, H))]
+    vi_b = [bm.verts.new(c) for c in ((-ix, -iy, T), (ix, -iy, T), (ix, iy, T), (-ix, iy, T))]
+    vi_t = [bm.verts.new(c) for c in ((-ix, -iy, H), (ix, -iy, H), (ix, iy, H), (-ix, iy, H))]
+
+    _add_face((vo_b[3], vo_b[2], vo_b[1], vo_b[0]), 0)  # bottom outer (-Z)
+    _add_face((vi_b[0], vi_b[1], vi_b[2], vi_b[3]), 1)  # floor inner (+Z)
+    for k in range(4):
+        kn = (k + 1) % 4
+        _add_face((vo_b[k], vo_b[kn], vo_t[kn], vo_t[k]), 0)   # outer wall
+        _add_face((vi_b[kn], vi_b[k], vi_t[k], vi_t[kn]), 1)   # inner wall
+        _add_face((vo_t[k], vo_t[kn], vi_t[kn], vi_t[k]), 2)   # top cut rim
+
+    # 4 distinct solid flaps hinged cleanly around the outer top rim (subtle asymmetry & organic bow)
+    flap_specs = (
+        # outward_dir, span_dir, half_w, r0, flap_len, fold_deg, bow_m, twist_deg
+        ((1.0, 0.0), (0.0, 1.0), hy - 0.004, hx, 0.095, 155.0, 0.003, 2.5),    # +X front
+        ((-1.0, 0.0), (0.0, -1.0), hy - 0.004, hx, 0.095, 158.0, 0.002, -2.0),  # -X hop entry/exit
+        ((0.0, 1.0), (-1.0, 0.0), hx - 0.004, hy, 0.102, 158.0, 0.003, -2.5),  # +Y far side
+        ((0.0, -1.0), (1.0, 0.0), hx - 0.004, hy, 0.102, 153.0, 0.004, 3.0),   # -Y near side
+    )
+    for out_d, span_d, half_w, r0, flen, fold_deg, bow_m, twist_deg in flap_specs:
+        ox, oy = out_d
+        sx, sy = span_d
+        fold_rad = math.radians(fold_deg)
+        twist_rad = math.radians(twist_deg)
+        # Profile points (r, z, is_inner_corner): 3 crease arc steps + 3 lengthwise panel steps
+        rings = []
+        crease_angs = (0.0, 0.5 * fold_rad, fold_rad)
+        for idx, a in enumerate(crease_angs):
+            r_out = r0 + 0.0004 * idx
+            z_out = H + 0.0002
+            r_in = r0 - T * math.cos(a)
+            z_in = H + T * math.sin(a)
+            rings.append((r_out, z_out, r_in, z_in))
+        ux, uz = math.sin(fold_rad), math.cos(fold_rad)
+        nx_in, nz_in = -math.cos(fold_rad), math.sin(fold_rad)
+        for frac in (0.33, 0.67, 1.0):
+            s_len = flen * frac
+            bow = bow_m * math.sin(math.pi * frac)
+            r_out = r0 + 0.0008 + ux * s_len + nx_in * bow
+            z_out = H + 0.0002 + uz * s_len + nz_in * bow
+            r_in = r_out + nx_in * T
+            z_in = z_out + nz_in * T
+            rings.append((r_out, z_out, r_in, z_in))
+
+        # Build left & right span strips along the flap so subtle corner twist reads naturally
+        cols = (-1.0, 1.0)
+        grid = []  # [ring_idx][col_idx] = (v_out, v_in)
+        for r_idx, (ro, zo, ri, zi) in enumerate(rings):
+            row = []
+            tw = twist_rad * max(0.0, (r_idx - 2) / 3.0)
+            for c_sgn in cols:
+                w = c_sgn * half_w
+                dz_tw = c_sgn * half_w * math.sin(tw) * 0.45
+                vo = bm.verts.new((ox * ro + sx * w, oy * ro + sy * w, zo + dz_tw))
+                vi = bm.verts.new((ox * ri + sx * w, oy * ri + sy * w, zi + dz_tw))
+                row.append((vo, vi))
+            grid.append(row)
+
+        for r_idx in range(len(rings) - 1):
+            vo00, vi00 = grid[r_idx][0]
+            vo01, vi01 = grid[r_idx][1]
+            vo10, vi10 = grid[r_idx + 1][0]
+            vo11, vi11 = grid[r_idx + 1][1]
+            _add_face((vo00, vo10, vo11, vo01), 0)  # outer / underside
+            _add_face((vi01, vi11, vi10, vi00), 1)  # inner / top face
+            _add_face((vo00, vi00, vi10, vo10), 2)  # side cut edge
+            _add_face((vi01, vo01, vo11, vi11), 2)  # opposite cut edge
+        # Root & tip cut edges
+        _add_face((grid[0][1][0], grid[0][0][0], grid[0][0][1], grid[0][1][1]), 2)
+        _add_face((grid[-1][0][0], grid[-1][1][0], grid[-1][1][1], grid[-1][0][1]), 2)
+
+    # Subtle kraft packing-tape strips on front (+X) and near (-Y) walls
+    tape_specs = (
+        ((hx, hx + 0.0005), (-0.017, 0.017), (0.004, 0.145), "X"),
+        ((-0.017, 0.017), (-hy - 0.0005, -hy), (0.004, 0.135), "Y"),
+    )
+    for (x0, x1), (y0, y1), (z0, z1), axis in tape_specs:
+        tv = [
+            bm.verts.new((x0, y0, z0)), bm.verts.new((x1, y0, z0)),
+            bm.verts.new((x1, y1, z0)), bm.verts.new((x0, y1, z0)),
+            bm.verts.new((x0, y0, z1)), bm.verts.new((x1, y0, z1)),
+            bm.verts.new((x1, y1, z1)), bm.verts.new((x0, y1, z1)),
+        ]
+        for fverts in (
+            (tv[0], tv[1], tv[5], tv[4]),
+            (tv[1], tv[2], tv[6], tv[5]),
+            (tv[2], tv[3], tv[7], tv[6]),
+            (tv[3], tv[0], tv[4], tv[7]),
+            (tv[4], tv[5], tv[6], tv[7]),
+            (tv[3], tv[2], tv[1], tv[0]),
+        ):
+            _add_face(fverts, 3)
+
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    me = bpy.data.meshes.new("box")
+    bm.to_mesh(me)
+    bm.free()
+
+    for m in mats:
+        me.materials.append(m)
+    me.update()
+
+    ob = bpy.data.objects.new("box", me)
+    ob.rotation_mode = "XYZ"
+    bpy.context.scene.collection.objects.link(ob)
+    return ob
+
+
 def build_props() -> dict:
     props = {}
     bpy.ops.mesh.primitive_uv_sphere_add(segments=32, ring_count=16, radius=0.032)
@@ -786,6 +1035,7 @@ def build_props() -> dict:
     b.inputs["Emission Strength"].default_value = 3.2
     halo.data.materials.append(hm)
     props["halo"] = halo
+    props["box"] = _build_cardboard_box()
     for ob in props.values():
         ob.hide_render = True
     return props

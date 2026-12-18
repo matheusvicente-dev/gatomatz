@@ -467,7 +467,7 @@ HANG_UP = 0.41  # scruff rise on screen, standing to hanging
 # limb hangs: angle, length, wrist / hock relative to the paw, toe pitch
 FRONT_HANG = (-55.0, 0.215, (-0.004, 0.0, 0.031), 72.0)  # ahead of the hip-parented elbow pole, or the elbow flips
 HIND_HANG = (-78.0, 0.255, (-0.030, 0.0, 0.065), 62.0)
-HANG_TAIL = [(10.0, 0.0), (6.0, 0.0), (-6.0, 0.0), (-26.0, 0.0), (-18.0, 0.0), (-22.0, 0.0)]
+HANG_TAIL = [(10.0, 0.0), (8.0, 0.0), (6.0, 0.0), (4.0, 0.0), (8.0, 0.0), (12.0, 0.0)]
 TAIL_SHARE = (0.55, 0.12, 0.12, 0.12, 0.12, 0.12)  # how the tail's swing spreads down its bones
 LEG_SWING, TAIL_SWING = 27.0, 44.0
 
@@ -540,7 +540,7 @@ def _planted(p: float) -> dict:
     leg_dir = _sub(hip_joint(q), HIND_PAW)
     n = math.hypot(*leg_dir)
     for leg in ("hL", "hR"):  # straightening legs: the hock comes onto the paw-to-hip line
-        hock = (0.066 * leg_dir[0] / n - 0.012 * leg_dir[1] / n, 0.0, 0.066 * leg_dir[1] / n + 0.012 * leg_dir[0] / n)
+        hock = (0.0697 * leg_dir[0] / n - 0.012 * leg_dir[1] / n, 0.0, 0.0697 * leg_dir[1] / n + 0.012 * leg_dir[0] / n)
         q["joints"][leg] = blend(_ST["joints"][leg], hock, u)
     _hang_forelegs(q, ease(min(1.0, p / 0.16)))
     return q
@@ -549,7 +549,7 @@ def _planted(p: float) -> dict:
 def _lifted(p: float) -> dict:
     """Off the floor: the body swings in under the hand and turns to the viewer, the hind legs hang."""
     v = (p - P_OFF) / (1.0 - P_OFF)
-    k = ease(v)
+    k = v ** 1.6
     off = _planted(P_OFF)
     q = blend(off, _hang_body(), k)
     hold(q, VIEW0[0], VIEW0[1] + _rise(p))
@@ -928,6 +928,10 @@ N_LIE, N_TURN_STAND, N_TURN_SIT, N_DROP = 80, 44, 34, 18
 def a_dragged_out(t):
     """Let go: from the still hang to the nose-down fall, which brain.py starts at frame 84 of the jump and speeds up."""
     s = t * N_DROP / (N_DROP - 1)
+    if s < 1e-9:
+        return hang()
+    if s > 1.0 - 1e-9:
+        return a_jump(88 / 144)
     return blend(hang(), a_jump((84 + 4 * s) / 144), ease(s))
 
 

@@ -16,6 +16,7 @@ import math
 import os
 import sys
 import time
+from collections.abc import Iterable
 
 import bmesh
 import bpy
@@ -1170,7 +1171,7 @@ def build_cat(rigged: bool = True) -> dict:
     return parts
 
 
-def render_poses(parts: dict, jobs: list[tuple[str, dict]]) -> None:
+def render_poses(parts: dict, jobs: Iterable[tuple[str, dict]]) -> None:
     import rig as R
 
     sc = bpy.context.scene
@@ -1178,7 +1179,7 @@ def render_poses(parts: dict, jobs: list[tuple[str, dict]]) -> None:
     if views:
         jobs = [(p.replace(".png", f"_{int(round(v)):+04d}.png".replace("+", "")), pose, v) for p, pose in jobs for v in views]
     else:
-        jobs = [(p, pose, None) for p, pose in jobs]
+        jobs = ((p, pose, None) for p, pose in jobs)  # lazy: other processes may render some of them meanwhile
 
     for ob in parts.get("fur", []):
         ob.hide_viewport = True  # still renders; spares a second fur evaluation per frame for a viewport nobody sees

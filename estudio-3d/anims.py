@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+from collections.abc import Iterable
 
 import rig as R
 
@@ -1715,7 +1716,7 @@ def _rounded(v):
     return round(float(v), 4) + 0.0
 
 
-def jobs(outdir: str, names: list[str] | None, test: bool) -> list[tuple[str, dict]]:
+def jobs(outdir: str, names: list[str] | None, test: bool) -> Iterable[tuple[str, dict]]:
     outdir = os.path.abspath(outdir)  # Blender resolves relative paths against the drive root
     os.makedirs(outdir, exist_ok=True)
     if test:
@@ -1743,6 +1744,7 @@ def jobs(outdir: str, names: list[str] | None, test: bool) -> list[tuple[str, di
                     json.dump(recipe, fh)
     todo = [(os.path.join(outdir, f"{k}.png"), q) for k, q in renders.items()]
     k, n = map(int, os.environ.get("CAT_PART", "0/1").split("/"))  # split the work between processes
-    part = [job for job in todo[k::n] if not os.path.exists(job[0])]
-    print(f"[anims] {len(todo)} unique renders, {len(part)} to do in part {k}/{n}", flush=True)
-    return part
+    print(f"[anims] {len(todo)} unique renders, {sum(not os.path.exists(p) for p, _ in todo[k::n])} to do in part {k}/{n}", flush=True)
+    # Then the other parts from the end, so an extra or a stopped process leaves no gap; checked again before each render.
+    rest = [job for i, job in enumerate(todo) if i % n != k]
+    return (job for job in todo[k::n] + rest[::-1] if not os.path.exists(job[0]))

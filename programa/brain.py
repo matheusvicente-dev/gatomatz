@@ -73,7 +73,7 @@ CLIMB_SPEED = 70.0
 EASE_RAMP_FRACTION = 0.18
 
 # Play once and hold the last frame; every other animation loops.
-_ONE_SHOT_ANIMS = frozenset({"corner_stretch", "edge_react"})
+_ONE_SHOT_ANIMS = frozenset({"corner_stretch", "edge_react", "fall_twist"})
 
 # Ground covered by one gait cycle, in sprite widths: stride / duty / ORTHO_SCALE (estudio-3d/anims.py, cat_anatomy.py).
 _CYCLE_LENGTH: dict[str, float] = {"walk": 0.17 / 0.58 / 0.92, "trot_run": 0.20 / 0.45 / 0.92}
@@ -152,6 +152,11 @@ _KNEAD_HEARTS = (
     ("heart", 0.34, 0.54, -4.5, -9.0, 1.25, None),
     ("heart", 0.86, 0.50, 4.5, -9.5, 1.30, None),
 )
+_DIZZY_STARS = (
+    ("star", 0.60, 0.50, -7.0, -6.0, 1.30, None),
+    ("star", 0.90, 0.50, 7.0, -6.0, 1.30, None),
+    ("star", 0.75, 0.44, 0.0, -9.0, 1.50, None),
+)
 
 
 def _lerp(a: float, b: float, t: float) -> float:
@@ -169,6 +174,18 @@ SWING_DAMPING = 1.5  # 1/s: a few swings, then still
 LEG_SPRING, LEG_DAMPING = 200.0, 14.0  # legs and tail follow the body faster than it swings, so they trail it
 LEG_LAG_GAIN = 3.0  # radians of trailing -> "dragged" lag axis
 TILT_SETTLE_DEG_PER_SEC = 35.0 / 0.15  # once let go, the body rights itself within 0.15 s
+
+FALL_SPEED_MAX = 980.0  # px/s downward
+HAND_SMOOTH_SEC = 0.05  # a hand that rests for a moment before letting go drops the cat instead of throwing it
+THROW_SPEED = 700.0  # px/s at release from which the cat is thrown
+THROW_MAX_X, THROW_MAX_UP = 2600.0, 1800.0  # px/s
+TWIST_SEC = ANIM_FRAME_COUNTS["fall_twist"] / MASTER_FPS  # turning over in the air, from upside down to paws first
+WALL_BOUNCE = 0.25  # speed kept after hitting the screen edge
+BONK_SPEED, BONK_DIZZY_SPEED = 500.0, 1000.0  # px/s into the wall that hurts, and that leaves the cat dizzy
+SLIDE_SEC = 0.06  # skid after a thrown landing
+SHAKE_SPEED = 600.0  # px/s sideways that counts as shaking once it reverses
+SHAKES_TO_DIZZY, SHAKES_FORGOTTEN_PER_SEC = 5.0, 2.0
+DIZZY_SEC = 2.0 * ANIM_FRAME_COUNTS["dizzy"] / MASTER_FPS
 
 
 def _plan_jump(y0: float, y1: float, clear: float) -> tuple[float, float, float, float, float]:
@@ -355,6 +372,11 @@ class CatBrain:
         self._legs, self._legs_v = 0.0, 0.0  # angle the legs and tail point at
         self.tilt = 0.0
         self.pivot = (0.0, 0.0)
+        self._cursor_was = (0.0, 0.0)  # last tick
+        self._hand_v = (0.0, 0.0)  # smoothed cursor velocity while held
+        self._shakes, self._shake_side = 0.0, 0.0
+        self._dizzy = False  # shows once the cat is back on its paws
+        self._fall_vx = 0.0
         self._fall_vy = 0.0
 
         # Active temporary interaction or fall/taskbar-hop state
@@ -612,6 +634,7 @@ class CatBrain:
             elif self._override_kind == "fall":
                 self._override_kind = None
                 self._fall_vy = 0.0
+                self._dizzy = False
             self._move_start_x = self.x
             self._move_start_y = self.y
             self._move_target_x = self.x
@@ -652,7 +675,7 @@ class CatBrain:
             self.y = float(target_y)
         self._clamp_pos()
 
-        self._dragging = False
+        self._dragging = self._dizzy = False
         self._fall_vy = 0.0
         self._on_icon_perch = (
             self._icon_zone_overlap_top(self.x) is not None
@@ -724,7 +747,9 @@ class CatBrain:
         self.bubble_text = None
         self._bubble_timer = 0.0
         self.lift = self._hang = 0.0
-        self._cursor = (float(mouse_x), float(mouse_y))
+        self._cursor = self._cursor_was = (float(mouse_x), float(mouse_y))
+        self._hand_v = (0.0, 0.0)
+        self._shakes, self._shake_side, self._dizzy = 0.0, 0.0, False
         sx, sy = self._scruff(0.0)
         self._grab = (mouse_x - self.x - sx, mouse_y - self.y - sy)
         self._scruff_at = (self.x + sx, self.y + sy)
@@ -758,8 +783,27 @@ class CatBrain:
                 return (i + max(0.0, min(1.0, (held[i] - below) / max(1e-9, held[i] - held[i + 1])))) / n
         return 1.0
 
+    def _feel_hand(self, dt: float) -> None:
+        """How fast the hand moves, for throwing the cat, and how often it turns back, for shaking it dizzy."""
+        (ox, oy), (cx, cy) = self._cursor_was, self._cursor
+        self._cursor_was = self._cursor
+        if dt <= 0.0:
+            return
+        keep = math.exp(-dt / HAND_SMOOTH_SEC)
+        vx, vy = self._hand_v
+        self._hand_v = vx, vy = _lerp((cx - ox) / dt, vx, keep), _lerp((cy - oy) / dt, vy, keep)
+        self._shakes = max(0.0, self._shakes - SHAKES_FORGOTTEN_PER_SEC * dt)
+        side = math.copysign(1.0, vx)
+        if abs(vx) >= SHAKE_SPEED and side != self._shake_side:
+            self._shakes += self._shake_side != 0.0
+            self._shake_side = side
+        if self._shakes >= SHAKES_TO_DIZZY and not self._dizzy:
+            self._dizzy = True
+            self._emit_particles(_DIZZY_STARS)
+
     def _hold_up(self, dt: float) -> None:
         """Lifted by the cursor: the sprite stays on the floor until the paws leave it, then hangs and swings."""
+        self._feel_hand(dt)
         mx, my = self._cursor
         floor = self._floor_y_for_x(mx - self._grip(self.lift)[0])
         target = self._lift_target(my - floor)
@@ -820,9 +864,78 @@ class CatBrain:
         self._move_start_y = self.y
         self._move_target_x = self.x
         self._move_target_y = self._floor_y_for_x(self.x)
-        self._fall_vy = max(80.0, self._fall_vy)
+        self._fall_vx, self._fall_vy = 0.0, max(80.0, self._fall_vy)
         self._land_left = 0.0
+        self._land_phase = 4.5 + self._fall_vy / FALL_SPEED_MAX
         self._set_anim("jump")
+
+    def _throw(self, vx: float, vy: float) -> None:
+        """Give a cat that has just started falling the speed of the hand that let it go."""
+        self._fall_vx = max(-THROW_MAX_X, min(THROW_MAX_X, vx))
+        self._fall_vy = max(-THROW_MAX_UP, min(FALL_SPEED_MAX, vy))
+        self._land_phase = 4.5 + self._fall_vy / FALL_SPEED_MAX
+        if math.hypot(vx, vy) >= THROW_SPEED and self._try_twist():
+            self._face_for_dx(self._fall_vx)
+
+    def _try_twist(self) -> bool:
+        """Tumble upside down, if there is time left in the air to turn over and land on the paws."""
+        drop, vy = max(0.0, self._floor_y_for_x(self.x) - self.y), self._fall_vy
+        if self.anim != "jump" or (math.sqrt(vy * vy + 2.0 * JUMP_GRAVITY * drop) - vy) / JUMP_GRAVITY < TWIST_SEC:
+            return False
+        self._set_anim("fall_twist")
+        return True
+
+    def _fly(self, dt: float) -> None:
+        """Sideways part of a fall: stopped by the screen edge, or by the side of the taskbar icons."""
+        x = self.x + self._fall_vx * dt
+        wall = max(
+            self._wall_x("jump", self.facing == "left", "left"),
+            min(self._wall_x("jump", self.facing == "right", "right"), x),
+        )
+        step = self._floor_y_for_x(wall) - self.y
+        landed = self._land_left > 0.0
+        if step < -2.0 or (landed and step > 2.0):
+            self._fall_vx = 0.0
+            return
+        self.x = wall
+        if wall == x:
+            return
+        hit, self._fall_vx = abs(self._fall_vx), 0.0 if landed else -WALL_BOUNCE * self._fall_vx
+        if hit >= BONK_SPEED and not landed:
+            self._dizzy = self._dizzy or hit >= BONK_DIZZY_SPEED
+            self._try_twist()
+            self._set_bubble("Pof!", 0.8)
+            self._emit_particles(_DIZZY_STARS)
+
+    def _fall(self, dt: float) -> None:
+        """Fall, or fly if thrown, onto the floor; then a cushioned landing before sitting down."""
+        self._fly(dt)
+        if self._land_left > 0.0:
+            self._fall_vx *= math.exp(-dt / SLIDE_SEC)
+            self.y = self._floor_y_for_x(self.x)
+            self._land_left -= dt
+            self._jump_frame = _jump_frame_at(_lerp(8.0, self._land_phase, max(0.0, self._land_left) / JUMP_LAND_SEC))
+            if self._land_left <= 0.0:
+                self._override_kind = None
+                self._on_icon_perch = self._icon_zone_overlap_top(self.x) is not None
+                self._enter_floor_rest(1.3)
+            return
+        if self.anim == "fall_twist" and self.frame_idx >= ANIM_FRAME_COUNTS["fall_twist"] - 1:
+            self._set_anim("jump")
+            self._land_phase = 5.0  # jump frame 90, the pose the twist ends in
+        self._fall_vy = min(FALL_SPEED_MAX, self._fall_vy + JUMP_GRAVITY * dt)
+        self.y += self._fall_vy * dt
+        if self.y < 0.0:  # thrown against the top of the screen
+            self.y, self._fall_vy = 0.0, max(0.0, self._fall_vy)
+        nose_down = 4.5 + self._fall_vy / FALL_SPEED_MAX  # as it speeds up
+        self._land_phase += max(-8.0 * dt, min(8.0 * dt, nose_down - self._land_phase))
+        ledge = self._floor_y_for_x(self.x)
+        if self.y >= ledge:
+            self.y = ledge
+            self._fall_vy = 0.0
+            self._land_left = JUMP_LAND_SEC
+            self._set_anim("jump")
+        self._jump_frame = _jump_frame_at(self._land_phase)
 
     def _start_taskbar_hop(self, target_y: float, going_up: bool) -> None:
         """Hop onto or down from taskbar icon zones; while walking, leap forward in a parabola."""
@@ -853,17 +966,22 @@ class CatBrain:
 
         if self.stationary:
             self._on_icon_perch = self._icon_zone_overlap_top(self.x) is not None and abs(self.y - self._floor_y_for_x(self.x)) <= 6.0
-            self._enter_stationary_pose(initial=True)
+            if self._dizzy:
+                self._enter_dizzy()
+            else:
+                self._enter_stationary_pose(initial=True)
             return
 
         ledge = self._floor_y_for_x(self.x)
-        if abs(self.y - ledge) <= 3.0 or self.y > ledge:
+        self.y = min(self.y, ledge)
+        if ledge - self.y <= 3.0 and math.hypot(*self._hand_v) < THROW_SPEED:
             self.y = ledge
             self._on_icon_perch = self._icon_zone_overlap_top(self.x) is not None
-            self._enter_taskbar_sit(duration=1.2)
+            self._enter_floor_rest(1.2)
             return
 
         self._start_fall()
+        self._throw(*self._hand_v)
 
     def _enter_pose(
         self,
@@ -902,6 +1020,20 @@ class CatBrain:
         self._settle_on_floor()
         dur = duration if duration is not None else self._rng.uniform(1.2, 2.0)
         self._enter_pose("taskbar_sit", "idle_sit", dur)
+
+    def _enter_floor_rest(self, duration: float) -> None:
+        """Back on the paws after being held: sit down, or stagger first if dizzy."""
+        if self._dizzy:
+            self._enter_dizzy()
+        else:
+            self._enter_taskbar_sit(duration)
+
+    def _enter_dizzy(self) -> None:
+        self._dizzy = False
+        if not self.stationary:
+            self._settle_on_floor()
+        self._enter_pose("stationary_idle" if self.stationary else "taskbar_dizzy", "dizzy", DIZZY_SEC, bubble="Tô tonto...")
+        self._emit_particles(_DIZZY_STARS)
 
     def _start_linear_move(
         self,
@@ -1316,7 +1448,7 @@ class CatBrain:
                 self._start_jump_to_desktop()
             else:
                 self._enter_taskbar_sit()
-        elif self._auto_phase in ("taskbar_play_yarn", "taskbar_chase_butterfly"):
+        elif self._auto_phase in ("taskbar_play_yarn", "taskbar_chase_butterfly", "taskbar_dizzy"):
             self._enter_taskbar_sit()
         elif self._auto_phase == "edge_peek_approach":
             self._enter_edge_peek_pose()
@@ -1510,25 +1642,7 @@ class CatBrain:
                 self._fall_vy = 0.0
                 self._enter_stationary_pose(initial=True)
             else:
-                ledge = self._floor_y_for_x(self.x)
-                if self._land_left > 0.0:
-                    # Cushioned landing before sitting down
-                    self.y = ledge
-                    self._land_left -= dt
-                    self._jump_frame = _jump_frame_at(_lerp(8.0, self._land_phase, max(0.0, self._land_left) / JUMP_LAND_SEC))
-                    if self._land_left <= 0.0:
-                        self._override_kind = None
-                        self._on_icon_perch = self._icon_zone_overlap_top(self.x) is not None
-                        self._enter_taskbar_sit(duration=1.3)
-                else:
-                    self._fall_vy = min(980.0, self._fall_vy + JUMP_GRAVITY * dt)
-                    self.y += self._fall_vy * dt
-                    self._land_phase = 4.5 + self._fall_vy / 980.0  # nose-down as it speeds up
-                    self._jump_frame = _jump_frame_at(self._land_phase)
-                    if self.y >= ledge:
-                        self.y = ledge
-                        self._fall_vy = 0.0
-                        self._land_left = JUMP_LAND_SEC
+                self._fall(dt)
         elif self._override_kind in ("hover", "click"):
             if self._override_kind == "click" and self.anim == "click_happy_hop":
                 elapsed = max(0.0, self._hop_duration - self._override_timer)

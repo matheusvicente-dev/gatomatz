@@ -110,10 +110,12 @@ class Transitions:
         if airborne:  # grabbed or falling: the body answers at once
             if old_anim in _HELD and anim in _HELD:
                 return
+            if old_anim == "fall_twist" and anim == "jump" and self._shown[1] >= ANIM_FRAME_COUNTS[old_anim] - 4:
+                return  # turned over in the air: the fall goes on from the same pose
             self._clips.clear()
             self._pos = 0.5
             self._cut = True  # grabbed: dissolves into drag_lift wherever the lift is
-            if old_anim == "dragged":
+            if old_anim == "dragged" and anim == "jump":
                 self._clips.append(_Clip(_clip_frames("dragged_out", facing), STAND, facing))
             return
 

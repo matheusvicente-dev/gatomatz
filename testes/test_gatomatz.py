@@ -1929,6 +1929,78 @@ class TestFloorOnlyGravityAndCaptureFixes(unittest.TestCase):
             self.assertLessEqual(cat.y, cat._floor_y_for_x(cat.x))
             last_pos, last_cursor = (cat.x, cat.y), cursor
 
+    def _hold_in_mid_air(self, facing: str = "right"):
+        import brain
+        from transitions import Transitions
+
+        cat = brain.CatBrain(self._make_metrics(), 196, 196)
+        body = Transitions(cat)
+        cat.x, cat.y, cat.facing = 860.0, 250.0, facing
+        sx, sy = cat._scruff(0.0)
+        cat.on_drag_start(round(cat.x + sx), round(cat.y + sy))
+        for _ in range(60):
+            body.tick(1 / 144)
+        return cat, body
+
+    def _let_go(self, cat, body) -> list:
+        """Release the cat and return every frame until it is sitting on the floor again."""
+        cat.on_drag_end()
+        seen = []
+        while cat._auto_phase != "taskbar_sit" or cat.airborne:
+            seen.append(body.tick(1 / 144))
+            self.assertLess(len(seen), 144 * 15, "never sat down")
+        return seen
+
+    def test_thrown_cat_hits_the_wall_turns_over_and_lands_dizzy(self) -> None:
+        import sprites
+
+        left, right = (round(v * 196) for v in sprites.VISIBLE_X["jump"])
+        for facing in ("right", "left"):
+            for side in (1, -1):
+                cat, body = self._hold_in_mid_air(facing)
+                mx, my = cat._cursor
+                for k in range(1, 22):
+                    cat.on_drag_move(round(mx + side * 13 * k), round(my))  # about 1900 px/s
+                    body.tick(1 / 144)
+                seen = self._let_go(cat, body)
+                air = [s for s in seen if s.anim in ("jump", "fall_twist")]
+                gaps = []
+                for s in air:
+                    lo, hi = (left, right) if s.facing == "right" else (196 - right, 196 - left)
+                    gaps.append(1920 - (s.x + hi) if side > 0 else s.x + lo)
+                    self.assertGreaterEqual(s.y, 0)
+                self.assertGreaterEqual(min(gaps), -1, "went through the wall")
+                self.assertLessEqual(min(gaps), 1, "stopped short of the wall")
+                self.assertIn("fall_twist", {s.anim for s in seen})
+                self.assertIn("dizzy", {s.anim for s in seen})
+                self.assertEqual(seen[-1].y, round(cat._floor_y_for_x(cat.x)))
+
+    def test_cat_held_still_before_letting_go_drops_straight_down(self) -> None:
+        cat, body = self._hold_in_mid_air()
+        mx, my = cat._cursor
+        for k in range(1, 22):
+            cat.on_drag_move(round(mx + 13 * k), round(my))
+            body.tick(1 / 144)
+        for _ in range(72):
+            body.tick(1 / 144)
+        x = cat.x
+        seen = self._let_go(cat, body)
+        self.assertLessEqual(max(abs(s.x - x) for s in seen), 1.0)
+        self.assertFalse({"fall_twist", "dizzy"} & {s.anim for s in seen})
+
+    def test_shaking_the_cat_makes_it_dizzy_but_carrying_it_does_not(self) -> None:
+        import math
+
+        for hertz, reach, dizzy in ((4.0, 120.0, True), (0.7, 300.0, False)):
+            cat, body = self._hold_in_mid_air()
+            mx, my = cat._cursor
+            for k in range(144 * 2):
+                cat.on_drag_move(round(mx + reach * math.sin(2 * math.pi * hertz * k / 144)), round(my))
+                body.tick(1 / 144)
+            for _ in range(144):  # the hand stops before it lets go
+                body.tick(1 / 144)
+            self.assertEqual("dizzy" in {s.anim for s in self._let_go(cat, body)}, dizzy, f"{hertz} Hz")
+
     def test_held_cat_swings_under_the_cursor_and_settles(self) -> None:
         import math
 

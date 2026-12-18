@@ -39,6 +39,7 @@ VISIBLE_X: dict[str, tuple[float, float]] = {
     "climb_edge_in": (0.112, 0.847),  # right: the nose, before rearing up
     "corner_stretch": (0.071, 0.852),  # left: rump and tail
     "edge_peek": (0.082, 0.852),  # right: the nose
+    "jump": (0.077, 0.857),  # both: thrown against the wall
     "edge_react": (0.077, 0.842),
     "scratch_edge": (0.148, 0.796),  # right: the claws
     "turn_stand": (0.112, 0.852),  # left: the tail, once turned away from the wall

@@ -16,6 +16,7 @@ AUTO_HIDE_LEDGE_HEIGHT = 44
 ABM_GETSTATE = 0x00000004
 ABS_AUTOHIDE = 0x00000001
 DWMWA_CLOAKED = 14
+DWMWA_EXTENDED_FRAME_BOUNDS = 9
 
 _DESKTOP_CLASSES = frozenset({"Progman", "WorkerW"})
 _SHELL_IGNORE_CLASSES = frozenset(
@@ -69,12 +70,22 @@ _user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
 _user32.GetWindowLongW.restype = ctypes.c_long
 _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_user32.IsZoomed.argtypes = [wintypes.HWND]
+_user32.IsZoomed.restype = wintypes.BOOL
+_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+_user32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
+_user32.EnumWindows.restype = wintypes.BOOL
 _OWN_PID = ctypes.windll.kernel32.GetCurrentProcessId()
 
+GW_OWNER = 4
 GW_HWNDPREV = 3
+GWL_STYLE = -16
 GWL_EXSTYLE = -20
+WS_CAPTION = 0x00C00000
 WS_EX_TOPMOST = 0x00000008
 WS_EX_TRANSPARENT = 0x00000020
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
 
 _user32.GetDC.argtypes = [wintypes.HWND]
 _user32.GetDC.restype = wintypes.HDC
@@ -525,3 +536,74 @@ def get_screen_metrics() -> ScreenMetrics:
         live_tray_rect=live_tray,
         taskbar_icon_zones=icon_zones,
     )
+
+
+# --- Top edges of open windows the cat can walk on -------------------------------------------
+# Reads only rects, class names, styles and flags of other windows: never their titles or
+# contents, and never moves, focuses or resizes them.
+MIN_LEDGE_WINDOW_W = 120
+MIN_LEDGE_SEGMENT_W = 60
+
+
+def _ledges_from_windows(
+    windows: list[tuple[int, int, int, int, int]],
+    work: tuple[int, int, int, int],
+    band_h: int,
+) -> tuple[tuple[int, int, int, int], ...]:
+    """Walkable ``(left, right, top, hwnd)`` segments, sorted by top, from window rects in z-order.
+
+    ``windows`` holds ``(left, top, right, bottom, hwnd)``, topmost first; hwnd 0 marks a window
+    that only covers others. An edge loses every part a higher window covers, on the edge itself
+    or in the ``band_h`` pixels above it where the cat stands; it is clipped to ``work``.
+    """
+    wl, wt, wr, wb = work
+    out: list[tuple[int, int, int, int]] = []
+    for i, (l, t, r, _b, hwnd) in enumerate(windows):
+        if not hwnd or r - l < MIN_LEDGE_WINDOW_W or t - band_h < wt or t >= wb:
+            continue  # the cat must fit between the edge and the top of the work area
+        segs = [(max(l, wl), min(r, wr))]
+        for ol, ot, or_, ob, _ in windows[:i]:
+            if ot <= t and ob > t - band_h:
+                segs = [p for sl, sr in segs for p in ((sl, min(sr, ol)), (max(sl, or_), sr)) if p[1] > p[0]]
+        out += [(sl, sr, t, hwnd) for sl, sr in segs if sr - sl >= MIN_LEDGE_SEGMENT_W]
+    return tuple(sorted(out, key=lambda s: (s[2], s[0])))
+
+
+def get_window_ledges(metrics: ScreenMetrics, band_h: int) -> tuple[tuple[int, int, int, int], ...]:
+    """Top edges of open app windows: ``(left, right, top, hwnd)`` in app pixels, sorted by top.
+
+    Ignores this app's windows, hidden/minimized/cloaked ones, click-through overlays and the
+    shell. Only real app windows give edges (not tool windows, owned popups or maximized ones),
+    but every visible window hides the edges below it.
+    """
+    if _dwmapi is None:
+        return ()
+    hwnds: list[int] = []
+
+    def collect(hwnd: int, _lparam: int) -> bool:
+        hwnds.append(hwnd)
+        return True
+
+    _user32.EnumWindows(_WNDENUMPROC(collect), 0)  # z-order, topmost first
+    scale = _display_scale()  # DWM frame bounds are real pixels; the app works in app pixels
+    pid, rect = wintypes.DWORD(), wintypes.RECT()
+    windows: list[tuple[int, int, int, int, int]] = []
+    for h in hwnds:
+        if not _user32.IsWindowVisible(h) or _user32.IsIconic(h) or _is_window_cloaked(h):
+            continue
+        ex = _user32.GetWindowLongW(h, GWL_EXSTYLE)
+        _user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        if ex & WS_EX_TRANSPARENT or pid.value == _OWN_PID or _get_window_class(h) in _SHELL_IGNORE_CLASSES:
+            continue
+        # The visible frame, without the invisible resize borders GetWindowRect includes.
+        if _dwmapi.DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect)):
+            continue
+        style = _user32.GetWindowLongW(h, GWL_STYLE)
+        app = not ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) and (
+            (style & WS_CAPTION) == WS_CAPTION or not _user32.GetWindow(h, GW_OWNER)
+        )
+        walkable = app and not _user32.IsZoomed(h)
+        frame = (round(v * scale) for v in (rect.left, rect.top, rect.right, rect.bottom))
+        windows.append((*frame, h if walkable else 0))
+    work = (metrics.work_left, metrics.work_top, metrics.work_right, metrics.work_bottom)
+    return _ledges_from_windows(windows, work, band_h)

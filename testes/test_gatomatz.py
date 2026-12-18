@@ -454,7 +454,7 @@ class TestSpritesContract(unittest.TestCase):
 
 
 class TestWinScreenAndNoWindowEnumeration(unittest.TestCase):
-    """Verify screen/taskbar metrics and ensure zero external app window collision enumeration."""
+    """Verify screen/taskbar metrics, window ledges, and that other windows are only ever read."""
 
     def test_get_screen_metrics_valid(self) -> None:
         import win_screen
@@ -476,8 +476,15 @@ class TestWinScreenAndNoWindowEnumeration(unittest.TestCase):
         self.assertIsInstance(win_screen.is_desktop_foreground(), bool)
         self.assertIsInstance(win_screen.is_foreground_fullscreen(metrics.screen_w, metrics.screen_h), bool)
 
-    def test_no_external_window_enumeration_for_collision(self) -> None:
-        forbidden = ("EnumWindows", "EnumChildWindows", "EnumThreadWindows")
+    def test_window_enumeration_is_confined_and_read_only(self) -> None:
+        # Only win_screen.py may list other windows (for ledges), and it may only read them:
+        # never their titles, never move, focus, resize, close or message them.
+        enumerate_ = ("EnumWindows", "EnumChildWindows", "EnumThreadWindows", "EnumDesktopWindows")
+        touch = (
+            "GetWindowText", "InternalGetWindowText", "SetWindowPos", "MoveWindow", "SetForegroundWindow",
+            "BringWindowToTop", "SetActiveWindow", "SetFocus", "ShowWindow", "SetWindowPlacement",
+            "SetWindowLong", "SetParent", "SendMessage", "PostMessage", "CloseWindow", "DestroyWindow",
+        )
         for fname in (
             "sprites.py",
             "brain.py",
@@ -487,16 +494,61 @@ class TestWinScreenAndNoWindowEnumeration(unittest.TestCase):
             "ui_menu.py",
             "main.py",
             "install_shortcuts.py",
+            "transitions.py",
         ):
-            fpath = os.path.join(APP_DIR, fname)
-            with open(fpath, "r", encoding="utf-8") as fh:
+            with open(os.path.join(APP_DIR, fname), "r", encoding="utf-8") as fh:
                 src = fh.read()
-            for symbol in forbidden:
-                self.assertNotIn(
-                    symbol,
-                    src,
-                    f"{fname} contains {symbol}; external app window enumeration is forbidden",
-                )
+            banned = touch if fname == "win_screen.py" else (*enumerate_, "GetWindowText")
+            for symbol in banned:
+                self.assertNotIn(symbol, src, f"{fname} uses {symbol}; other windows are only read, in win_screen.py")
+
+    def test_ledges_from_windows_occlusion(self) -> None:
+        from win_screen import _ledges_from_windows as ledges
+
+        work, band = (0, 0, 1920, 1040), 100
+        win = (200, 400, 1000, 900, 7)  # (left, top, right, bottom, hwnd), topmost first
+        self.assertEqual(ledges([win], work, band), ((200, 1000, 400, 7),))
+        # partial cover from the left, a split in two, and a full cover
+        self.assertEqual(ledges([(0, 300, 500, 800, 1), win], work, band)[-1], (500, 1000, 400, 7))
+        self.assertEqual(
+            ledges([(400, 350, 600, 700, 0), win], work, band), ((200, 400, 400, 7), (600, 1000, 400, 7))
+        )
+        self.assertEqual(ledges([(100, 300, 1100, 950, 0), win], work, band), ())
+        # a window whose bottom reaches the band above the edge blocks it; one ending above the band or
+        # starting below the edge does not; a window lower in z-order never covers a higher one
+        self.assertEqual(ledges([(300, 100, 700, 301, 0), win], work, band), ((200, 300, 400, 7), (700, 1000, 400, 7)))
+        self.assertEqual(ledges([(300, 100, 700, 300, 0), win], work, band), ((200, 1000, 400, 7),))
+        self.assertEqual(ledges([(300, 401, 700, 800, 0), win], work, band), ((200, 1000, 400, 7),))
+        self.assertEqual(ledges([win, (0, 300, 1920, 1000, 0)], work, band), ((200, 1000, 400, 7),))
+        # a stack: A on top, B behind it (edge higher), C at the back losing both covered parts
+        a, b, c = (100, 500, 900, 1000, 1), (300, 300, 1200, 900, 2), (0, 600, 1500, 1000, 3)
+        self.assertEqual(
+            ledges([a, b, c], work, band),
+            ((300, 1200, 300, 2), (100, 900, 500, 1), (0, 100, 600, 3), (1200, 1500, 600, 3)),
+        )
+        # leftovers under 60 px are dropped; narrow windows and occluder-only windows give no edge
+        self.assertEqual(ledges([(259, 350, 1000, 700, 0), win], work, band), ())
+        self.assertEqual(ledges([(260, 350, 1000, 700, 0), win], work, band), ((200, 260, 400, 7),))
+        self.assertEqual(ledges([(500, 400, 619, 900, 5), (500, 400, 900, 900, 0)], work, band), ())
+        # clipped to the work area; no edge too close to the top for the cat, or below the work area
+        self.assertEqual(ledges([(-200, 400, 300, 900, 4), (1800, 400, 2400, 900, 5)], work, band),
+                         ((0, 300, 400, 4), (1800, 1920, 400, 5)))
+        self.assertEqual(ledges([(200, 99, 1000, 900, 7)], work, band), ())
+        self.assertEqual(ledges([(200, 100, 1000, 900, 7)], work, band), ((200, 1000, 100, 7),))
+        self.assertEqual(ledges([(200, 1040, 1000, 1200, 7)], work, band), ())
+
+    def test_live_window_ledges_are_cheap_and_inside_the_work_area(self) -> None:
+        import win_screen
+
+        m = win_screen.get_screen_metrics()
+        t0 = time.perf_counter()
+        found = win_screen.get_window_ledges(m, 136)
+        self.assertLess(time.perf_counter() - t0, 0.5)
+        self.assertEqual(list(found), sorted(found, key=lambda s: (s[2], s[0])))
+        for left, right, top, hwnd in found:
+            self.assertTrue(m.work_left <= left < right <= m.work_right and hwnd)
+            self.assertGreaterEqual(right - left, win_screen.MIN_LEDGE_SEGMENT_W)
+            self.assertTrue(m.work_top + 136 <= top < m.work_bottom)
 
 
 class TestCatBrainV2Contract(unittest.TestCase):

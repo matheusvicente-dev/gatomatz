@@ -440,6 +440,17 @@ class TestSpritesContract(unittest.TestCase):
                 self.assertEqual(set(pack.namelist()), expected, f"{px}px pack is incomplete")
                 self.assertIsNone(pack.testzip())
 
+    def test_wall_pose_extents_match_the_pack(self) -> None:
+        import sprites
+
+        for size_name, px in sprites.SIZE_PRESETS.items():
+            frames = sprites.build_all_sprites(size_name)
+            for anim, (left, right) in sprites.VISIBLE_X.items():
+                boxes = [f.getchannel("A").point(lambda a: 255 * (a > 40)).getbbox() for f in frames[anim]["right"]]
+                slack = 0.5 if px == 196 else 2.0  # measured on the 196 px pack; the others are resized copies
+                self.assertAlmostEqual(min(b[0] for b in boxes), left * px, delta=slack, msg=f"{px}px {anim} left")
+                self.assertAlmostEqual(max(b[2] for b in boxes), right * px, delta=slack, msg=f"{px}px {anim} right")
+
     def test_animation_speed_is_the_same_at_every_fps_option(self) -> None:
         import brain
         import sprites
@@ -750,6 +761,7 @@ class TestCatBrainV2Contract(unittest.TestCase):
         metrics = self._make_metrics()
         sprite_w, sprite_h = 72, 72
         ground_px = round(sprite_h * sprites.FLOOR_Y_RATIO)
+        paws = sprites.VISIBLE_X["climb_edge"][1] * sprite_w  # climbing hangs the most transparent margin off the screen
         cat = CatBrain(metrics, sprite_w=sprite_w, sprite_h=sprite_h)
         cat.set_mode("roam_all")
 
@@ -759,8 +771,8 @@ class TestCatBrainV2Contract(unittest.TestCase):
             st = cat.tick(0.1)
             self.assertIn(st.anim, sprites.ANIMATION_KEYS)
             self.assertIn(st.facing, ("left", "right"))
-            self.assertGreaterEqual(st.x, 0)
-            self.assertLessEqual(st.x, metrics.screen_w - sprite_w)
+            self.assertGreaterEqual(st.x, paws - sprite_w - 1)
+            self.assertLessEqual(st.x, metrics.screen_w - paws + 1)
             self.assertGreaterEqual(st.y, 0)
             self.assertLessEqual(st.y, metrics.screen_h - ground_px)
             observed.add(st.anim)
@@ -850,22 +862,28 @@ class TestCatBrainV2Contract(unittest.TestCase):
         metrics = self._make_metrics()
         sprite_w, sprite_h = 72, 72
         ground_px = round(sprite_h * sprites.FLOOR_Y_RATIO)
-        max_x = metrics.screen_w - sprite_w
+        paws = sprites.VISIBLE_X["climb_edge"][1] * sprite_w
 
         cat = CatBrain(metrics, sprite_w=sprite_w, sprite_h=sprite_h)
         cat.set_mode("roam_all")
 
         observed = set()
-        scratch_edge_positions: list[tuple[int, str]] = []
+        wall_poses: set[str] = set()
         for _ in range(4500):
             st = cat.tick(0.1)
-            self.assertGreaterEqual(st.x, 0)
-            self.assertLessEqual(st.x, max_x)
+            self.assertGreaterEqual(st.x, paws - sprite_w - 1)
+            self.assertLessEqual(st.x, metrics.screen_w - paws + 1)
             self.assertGreaterEqual(st.y, 0)
             self.assertLessEqual(st.y, metrics.screen_h - ground_px)
             observed.add(st.anim)
-            if st.anim == "scratch_edge":
-                scratch_edge_positions.append((st.x, st.facing))
+            if st.anim in ("edge_peek", "edge_react", "scratch_edge", "corner_stretch") and cat._auto_phase == st.anim:
+                # The visible body (claws, nose, rump) touches the screen edge, without being cut by it
+                left, right = sprites.VISIBLE_X[st.anim]
+                if st.facing == "left":
+                    left, right = 1.0 - right, 1.0 - left
+                gaps = (st.x + left * sprite_w, metrics.screen_w - st.x - right * sprite_w)
+                self.assertLessEqual(abs(min(gaps)), 1.0, f"{st.anim} facing {st.facing} at x={st.x}: {gaps}")
+                wall_poses.add(st.anim)
 
         for new_anim in ("scratch_edge", "play_yarn", "chase_butterfly", "loaf_knead"):
             self.assertIn(
@@ -873,15 +891,7 @@ class TestCatBrainV2Contract(unittest.TestCase):
                 observed,
                 f"v5 animation {new_anim} was never triggered during roaming (observed: {sorted(observed)})",
             )
-
-        # When scratching the edge, cat must sit at x=0 facing left or x=max_x facing right
-        self.assertTrue(scratch_edge_positions)
-        for sx, sfacing in scratch_edge_positions:
-            if sx <= 2:
-                self.assertEqual(sfacing, "left")
-            else:
-                self.assertGreaterEqual(sx, max_x - 2)
-                self.assertEqual(sfacing, "right")
+        self.assertEqual(wall_poses, {"edge_peek", "edge_react", "scratch_edge", "corner_stretch"})
 
 
 class TestWin32WindowTrayAndAppContract(unittest.TestCase):
@@ -1743,6 +1753,64 @@ class TestFloorOnlyGravityAndCaptureFixes(unittest.TestCase):
                 last = frame
                 seen.add(st.anim)
             self.assertTrue({"sit_transition", "turn_stand", "walk_in", "walk_out", "lie_down"} <= seen, seen)
+
+    def test_wall_poses_touch_the_screen_edge(self) -> None:
+        import brain
+        import sprites
+        from transitions import Transitions
+
+        metrics, screen_w = self._make_metrics(), 1920
+        frames = sprites.build_all_sprites("large")
+        boxes: dict[tuple[str, str, int], tuple[int, int]] = {}
+
+        def gap(st: brain.CatRenderState, side: str) -> int:
+            """Columns between the visible body and the screen edge on ``side``; negative where the edge cuts it."""
+            key = (st.anim, st.facing, st.frame_idx)
+            if key not in boxes:
+                box = frames[st.anim][st.facing][st.frame_idx].getchannel("A").point(lambda a: 255 * (a > 40)).getbbox()
+                boxes[key] = box[0], box[2]
+            return st.x + boxes[key][0] if side == "left" else screen_w - st.x - boxes[key][1]
+
+        for start, pose in (
+            ("_start_edge_peek", "edge_peek"),
+            ("_start_edge_react", "edge_react"),
+            ("_start_scratch_edge", "scratch_edge"),
+            ("_start_corner_stretch", "corner_stretch"),
+            ("_pick_next_desktop_phase", "desktop_climb"),
+        ):
+            for side, x in (("left", 400.0), ("right", 1300.0)):
+                cat = brain.CatBrain(metrics, 196, 196)
+                cat.set_mode("roam_all")
+                cat.x = x
+                body = Transitions(cat)
+                cat._desktop_steps_left, cat._desktop_action_bag.next = 1, lambda: "desktop_climb"
+                getattr(cat, start)()
+                at_pose, climbing, done = [], [], False
+                for _ in range(60 * 40):
+                    st = body.tick(1 / 60)
+                    g = gap(st, side)
+                    if cat._auto_phase == pose and st.anim in (pose, "climb_edge"):
+                        at_pose.append(g)
+                        done = True
+                        if 0.2 < 1.0 - max(0.0, cat._phase_timer) / cat._phase_duration < 0.8:
+                            climbing.append(g)
+                    if pose in ("corner_stretch", "desktop_climb"):  # no clip on the way in or out is cut either
+                        self.assertGreaterEqual(g, 0, f"{pose} {side}: {st.anim}[{st.frame_idx}] cut by the edge")
+                    if done and cat._auto_phase != pose and st.anim == "walk":  # turned round and walking away
+                        break
+                self.assertTrue(at_pose, f"{pose} {side} never reached")
+                self.assertGreaterEqual(min(at_pose), 0, f"{pose} {side} is cut by the screen edge")
+                self.assertLessEqual(min(at_pose), 2, f"{pose} {side} stops short of the screen edge")
+                if pose == "desktop_climb":
+                    self.assertLessEqual(max(climbing), 3, f"climbing paws leave the {side} edge")
+
+        # A walk into the wall goes all the way and reacts to it
+        cat = brain.CatBrain(metrics, 196, 196)
+        cat.x = cat._work_x_bounds()[1] - 100.0
+        cat._rng.random = lambda: 0.0  # turns round, toward the near wall
+        cat._start_taskbar_walk()
+        self.assertEqual(cat._auto_phase, "edge_react_approach")
+        self.assertAlmostEqual(cat._move_target_x, screen_w - sprites.VISIBLE_X["edge_react"][1] * 196)
 
     def test_cat_turns_and_gets_up_instead_of_flipping(self) -> None:
         import brain

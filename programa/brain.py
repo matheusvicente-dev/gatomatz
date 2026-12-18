@@ -13,6 +13,7 @@ from sprites import (
     HANG_CENTRE_OF_MASS,
     MASTER_FPS,
     TRANSITION_FRAME_COUNTS,
+    VISIBLE_X,
 )
 from win_screen import ScreenMetrics
 
@@ -407,8 +408,18 @@ class CatBrain:
     def _clamp_y(self, val: float) -> float:
         return max(0.0, min(float(self._max_y()), float(val)))
 
+    def _wall_x(self, anim: str, facing_wall: bool = True, side: str | None = None) -> float:
+        """Sprite x that puts the visible body of ``anim`` flush against the screen edge on ``side``."""
+        left, right = VISIBLE_X[anim]
+        reach = (right if facing_wall else 1.0 - left) * self.sprite_w  # from the sprite side away from the wall
+        return reach - self.sprite_w if (side or self._edge_side) == "left" else self.metrics.screen_w - reach
+
+    def _clamp_wall_x(self, val: float) -> float:
+        """Like _clamp_x, but lets the transparent margin of a pose at the wall hang off the screen (climbing hangs furthest)."""
+        return max(self._wall_x("climb_edge", side="left"), min(self._wall_x("climb_edge", side="right"), float(val)))
+
     def _clamp_pos(self) -> None:
-        self.x = self._clamp_x(self.x)
+        self.x = self._clamp_wall_x(self.x)
         self.y = self._clamp_y(self.y)
 
     def _ledge_y(self) -> float:
@@ -658,7 +669,12 @@ class CatBrain:
     def on_hover_enter(self, mouse_x: int, mouse_y: int) -> str:
         """Face cursor and trigger a non-repeating hover reaction when off cooldown."""
         self.on_hover_move(mouse_x, mouse_y)
-        if self._dragging or self._hover_cooldown > 0.0 or self._override_kind in ("click", "fall", "taskbar_hop"):
+        if (
+            self._dragging
+            or self._hover_cooldown > 0.0
+            or self._override_kind in ("click", "fall", "taskbar_hop")
+            or self._auto_phase == "desktop_climb"  # hanging on the screen edge, where a reaction pose would be cut
+        ):
             return self._last_hover_kind
 
         self._face_toward(float(mouse_x))
@@ -680,7 +696,8 @@ class CatBrain:
     def on_click(self, mouse_x: int, mouse_y: int) -> str:
         """Immediately trigger a shuffled non-repeating click interaction."""
         answering = self._override_kind == "click" and (self._held or self.y < self._hop_base_y - 3.0)
-        if answering or self._override_kind in ("fall", "taskbar_hop"):  # on its way to a pose, or off the floor
+        climbing = self._auto_phase == "desktop_climb"
+        if answering or climbing or self._override_kind in ("fall", "taskbar_hop"):  # on its way to a pose, or off the floor
             return self._click_bag._last or CLICK_INTERACTIONS[0]
         self._face_toward(float(mouse_x))
         chosen = self._click_bag.next()
@@ -814,7 +831,7 @@ class CatBrain:
             remaining = self._move_target_x - self.x
             dx = math.copysign(min(abs(remaining), self.sprite_w * 0.35), remaining)
         self._hop_start_x = self.x
-        self._hop_target_x = self._clamp_x(self.x + dx)
+        self._hop_target_x = self._clamp_wall_x(self.x + dx)
         if dx:
             target_y = self._floor_y_for_x(self._hop_target_x)
             going_up = self._icon_zone_overlap_top(self._hop_target_x) is not None
@@ -896,7 +913,7 @@ class CatBrain:
     ) -> None:
         self._move_start_x = self.x
         self._move_start_y = self.y
-        self._move_target_x = self._clamp_x(target_x)
+        self._move_target_x = self._clamp_wall_x(target_x)
         self._move_target_y = self._clamp_y(target_y)
         dx, dy = self._move_target_x - self._move_start_x, self._move_target_y - self._move_start_y
         dist = math.hypot(dx, dy)
@@ -925,6 +942,9 @@ class CatBrain:
         target_x = self._clamp_x(max(left, min(right, self.x + direction * offset)))
         if abs(target_x - self.x) < 40.0:
             target_x = right if self.x - left < right - self.x else left
+        if target_x in (left, right):  # a walk into the wall goes all the way and reacts to it
+            self._start_edge_react(side="left" if target_x == left else "right")
+            return
         self._settle_on_floor()
         self._start_linear_move("taskbar_walk", "walk", target_x, self.y, TASKBAR_WALK_SPEED)
 
@@ -943,7 +963,7 @@ class CatBrain:
             on_desktop = False
         self._edge_side = self._pick_edge_side()
         self._edge_was_desktop = on_desktop
-        edge_x = 0.0 if self._edge_side == "left" else float(self._max_x())
+        edge_x = self._wall_x("edge_peek")
         if not on_desktop:
             self._settle_on_floor()
         self._edge_return_y = target_y = self.y
@@ -964,7 +984,7 @@ class CatBrain:
 
     def _start_corner_stretch(self) -> None:
         self._edge_side = self._pick_edge_side()
-        corner_x = 0.0 if self._edge_side == "left" else float(self._max_x())
+        corner_x = self._wall_x("corner_stretch", facing_wall=False)
         self._settle_on_floor()
         if abs(self.x - corner_x) <= 4.0:
             self.x = corner_x
@@ -980,17 +1000,17 @@ class CatBrain:
         self._set_anim("corner_stretch")
         self._set_bubble("Que cantinho bom~", 1.7)
 
-    def _start_edge_react(self, on_desktop: bool = False) -> None:
+    def _start_edge_react(self, on_desktop: bool = False, side: str | None = None) -> None:
         if self.mode == "taskbar_only":
             on_desktop = False
-        self._edge_side = self._pick_edge_side()
+        self._edge_side = side or self._pick_edge_side()
         self._edge_was_desktop = on_desktop
-        margin = 6.0
-        border_x = margin if self._edge_side == "left" else max(0.0, float(self._max_x()) - margin)
+        border_x = self._wall_x("edge_react")
         if not on_desktop:
             self._settle_on_floor()
         self._edge_return_y = target_y = self.y
-        if abs(self.x - border_x) <= 12.0:
+        if abs(self.x - border_x) <= 4.0:
+            self.x = border_x
             self._enter_edge_react_pose()
             return
         speed = DESKTOP_WALK_SPEED if on_desktop else TASKBAR_WALK_SPEED
@@ -1026,7 +1046,7 @@ class CatBrain:
             on_desktop = False
         self._edge_side = self._pick_edge_side()
         self._edge_was_desktop = on_desktop
-        edge_x = 0.0 if self._edge_side == "left" else float(self._max_x())
+        edge_x = self._wall_x("scratch_edge")
         if not on_desktop:
             self._settle_on_floor()
         self._edge_return_y = target_y = self.y
@@ -1170,15 +1190,19 @@ class CatBrain:
         self._desktop_steps_left -= 1
         action = self._desktop_action_bag.next()
 
-        if action == "desktop_walk":
-            tx, ty = self._pick_desktop_target()
-            self._start_linear_move("desktop_walk", "walk", tx, ty, DESKTOP_WALK_SPEED)
-        elif action == "desktop_trot":
-            tx, ty = self._pick_desktop_target(max_dist=MAX_TROT_DISTANCE)
-            self._start_linear_move("desktop_trot", "trot_run", tx, ty, TROT_RUN_SPEED)
+        if action in ("desktop_walk", "desktop_trot"):
+            trot = action == "desktop_trot"
+            tx, ty = self._pick_desktop_target(max_dist=MAX_TROT_DISTANCE if trot else None)
+            left, right = self._work_x_bounds()
+            if tx in (left, right):  # a walk into the wall goes all the way and reacts to it
+                self._start_edge_react(on_desktop=True, side="left" if tx == left else "right")
+            elif trot:
+                self._start_linear_move("desktop_trot", "trot_run", tx, ty, TROT_RUN_SPEED)
+            else:
+                self._start_linear_move("desktop_walk", "walk", tx, ty, DESKTOP_WALK_SPEED)
         elif action == "desktop_climb":
             self._edge_side = "left" if self.x < self.metrics.screen_w * 0.5 else "right"
-            edge_x = 0.0 if self._edge_side == "left" else float(self._max_x())
+            edge_x = self._wall_x("climb_edge_in")
             self._start_linear_move("desktop_climb_approach", "walk", edge_x, self.y, DESKTOP_WALK_SPEED)
         elif action == "edge_peek":
             self._start_edge_peek(on_desktop=True)
@@ -1288,13 +1312,7 @@ class CatBrain:
         ):
             self._pick_taskbar_idle_or_action()
         elif self._auto_phase == "taskbar_walk":
-            if self.x <= 6.0 or self.x >= self._max_x() - 6.0:
-                self._enter_corner_stretch_pose()
-            elif self.x <= 18.0 or self.x >= self._max_x() - 18.0:
-                self._edge_was_desktop = False
-                self._edge_return_y = self.y
-                self._enter_edge_react_pose()
-            elif self.mode == "roam_all" and self._rng.random() < 0.45:
+            if self.mode == "roam_all" and self._rng.random() < 0.45:
                 self._start_jump_to_desktop()
             else:
                 self._enter_taskbar_sit()
@@ -1338,15 +1356,13 @@ class CatBrain:
             self._pick_next_desktop_phase()
         elif self._auto_phase == "desktop_climb_approach":
             self._enter_desktop_climb()
-        elif self._auto_phase in ("desktop_walk", "desktop_trot"):
-            if self.x <= 18.0 or self.x >= self._max_x() - 18.0:
-                self._edge_was_desktop = True
-                self._edge_return_y = self.y
-                self._enter_edge_react_pose()
-            else:
-                self._pick_next_desktop_phase()
+        elif self._auto_phase == "desktop_climb":
+            # Off the wall first: the next pose (a yarn ball, a butterfly) may not fit this close to the screen edge.
+            self._edge_was_desktop, self._edge_return_y = True, self.y
+            self._walk_back_inward("edge_react_return", True)
         elif self._auto_phase in (
-            "desktop_climb",
+            "desktop_walk",
+            "desktop_trot",
             "desktop_sit",
             "desktop_play_yarn",
             "desktop_chase_butterfly",
@@ -1393,6 +1409,11 @@ class CatBrain:
         elif self._auto_phase == "desktop_climb":
             eased = _ease_cubic_trapezoid(linear_progress)
             self.y = self._move_start_y + (self._climb_target_y - self._move_start_y) * eased
+            # The paws reach the wall as the cat starts climbing and leave it as it stops: it rears up where its nose
+            # touched the wall and gets down where it can turn away, so no in-between clip is cut by the screen edge.
+            on_wall = min(1.0, linear_progress / EASE_RAMP_FRACTION, (1.0 - linear_progress) / EASE_RAMP_FRACTION)
+            foot = self._wall_x("climb_edge_in") if linear_progress < 0.5 else self._wall_x("turn_stand", facing_wall=False)
+            self.x = _lerp(foot, self._wall_x("climb_edge"), on_wall)
         elif self._auto_phase in ("jump_to_desktop", "jump_to_taskbar"):
             u, self.y, self._jump_frame = _jump_sample(linear_progress * self._phase_duration, self._jump_plan)
             self.x = _lerp(self._move_start_x, self._move_target_x, u)

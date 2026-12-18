@@ -32,6 +32,18 @@ DEFAULT_SIZE: str = "medium"
 GROUND_Y_RATIO: float = 0.95
 FLOOR_Y_RATIO: float = 0.98  # lowest paw pixel: the paws nearest the camera reach below the ground line
 
+# Visible body (alpha > 40) of the poses that touch a screen edge: (first, last + 1) column over all their frames, as
+# fractions of the frame width, facing right. The rest of the frame is transparent margin that may hang off the screen.
+VISIBLE_X: dict[str, tuple[float, float]] = {
+    "climb_edge": (0.153, 0.760),  # right: front paws on the wall
+    "climb_edge_in": (0.112, 0.842),  # right: the nose, before rearing up
+    "corner_stretch": (0.071, 0.847),  # left: rump and tail
+    "edge_peek": (0.082, 0.872),  # right: the nose
+    "edge_react": (0.071, 0.842),
+    "scratch_edge": (0.148, 0.796),  # right: the claws
+    "turn_stand": (0.112, 0.852),  # left: the tail, once turned away from the wall
+}
+
 ANIMATION_KEYS: tuple[str, ...] = (
     # Movements / Idle / Screen-Geometry (19)
     "idle_sit",

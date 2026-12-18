@@ -651,10 +651,15 @@ class GatoMatzApp:
         bubble_text: str | None,
         bubble_at: tuple[float, float],
         bubble_level: float = 1.0,
+        tilt_deg: float = 0.0,
+        pivot: tuple[float, float] = (0.0, 0.0),
     ) -> Image.Image:
         """Compose the cat, VFX sprites, and compact speech bubble into one RGBA surface."""
         composite = Image.new("RGBA", (self.canvas_w, self.canvas_h), (0, 0, 0, 0))
         composite.alpha_composite(cat_img, (self.cat_offset_x, self.cat_offset_y))
+        if tilt_deg:  # turned premultiplied, or the fur edges darken; on the whole canvas, so no leg is clipped
+            centre = (self.cat_offset_x + pivot[0], self.cat_offset_y + pivot[1])
+            composite = composite.convert("RGBa").rotate(tilt_deg, Image.Resampling.BILINEAR, center=centre).convert("RGBA")
 
         for particle, px, py in resolved_particles:
             vfx_img = self.vfx_photos.get(particle.kind)
@@ -759,12 +764,13 @@ class GatoMatzApp:
             bx = round(max(half - win_x, min(self.metrics.screen_w - half - win_x, bx)))  # whole on the screen
             bubble_at = (bx, round(by))
             bubble_key = (bubble_text, self.size_name, bubble_at, round(bubble_level, 2))
-        sprite_key = (anim, facing, frame_idx, self.size_name, round(fade, 3))
+        tilt = round(state.tilt_deg, 1)
+        sprite_key = (anim, facing, frame_idx, self.size_name, round(fade, 3), tilt, state.pivot if tilt else None)
         composite_key = (sprite_key, vfx_key, bubble_key)
 
         if composite_key != self._last_composite_key or self._last_composite_img is None:
             self._last_composite_img = self._compose_rgba_frame(
-                cat_img, resolved_particles, bubble_text, bubble_at or (0.0, 0.0), bubble_level
+                cat_img, resolved_particles, bubble_text, bubble_at or (0.0, 0.0), bubble_level, tilt, state.pivot
             )
             self._last_composite_key = composite_key
             if self.window_ctrl.update_layered_frame(

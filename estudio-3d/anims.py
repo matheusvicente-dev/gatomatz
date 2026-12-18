@@ -795,6 +795,240 @@ def a_click_holy_blessing(t):
 
 
 # ---------------------------------------------------------------------------
+# Cardboard box animations: enter from stand(), cozy idle loop, exit to stand()
+# ---------------------------------------------------------------------------
+
+N_BOX_SIT = 192
+N_BOX_IN = 186
+N_BOX_OUT = 168
+
+BOX_YAW = -36.0
+BOX_CAT_RX = 0.035
+# Center box around the seated cat's body midpoint (~x_local = -0.044) rotated by BOX_YAW
+_BOX_RAD = math.radians(BOX_YAW)
+BOX_POS = (BOX_CAT_RX - 0.044 * math.cos(_BOX_RAD), -0.044 * math.sin(_BOX_RAD), 0.0)
+
+
+def _box_prop(scale: float) -> tuple:
+    return (BOX_POS[0], BOX_POS[1], 0.0, (0.0, 0.0, _BOX_RAD), (scale, scale, scale))
+
+
+def _box_sit_base(breathe: float = 0.0) -> dict:
+    """Compact upright sit tucked cleanly inside the cardboard box."""
+    p = R.rest_pose()
+    p["hips"] = (-0.095, 0.100 + 0.0025 * breathe, -49.0)
+    p["pelvis"] = 21.0
+    p["spine"] = [(-4.0 + 0.8 * breathe, 0.0), (10.0, 0.0), (14.0, 0.0)]
+    p["neck"] = (10.0, 0.0, 0.0)
+    p["head"] = (10.0, -14.0, 0.0)
+    sx, _ = shoulder(p)
+    for leg, sgn in (("fL", 1), ("fR", -1)):
+        set_paw(p, leg, sx + 0.015, 0.015, pitch=0.0, y=0.028 * sgn, joint=(-0.018, 0.0, 0.030))
+    hx, _ = hip_joint(p)
+    for leg, sgn in (("hL", 1), ("hR", -1)):
+        set_paw(p, leg, hx + 0.095, 0.016, y=0.042 * sgn, joint=(-0.062, 0.0, 0.008))
+    # Immediately bend tail sharply sideways at root so entire tail stays coiled well inside cavity
+    p["tail"] = [(26.0, 72.0), (2.0, 55.0), (2.0, 40.0), (2.0, 28.0), (0.0, 20.0), (0.0, 14.0)]
+    p["root"] = (BOX_CAT_RX, 0.0, 0.0, BOX_YAW)
+    p["fur_lag"] = (0.0, 0.0, 0.0)
+    p["props"] = {"box": _box_prop(1.0)}
+    return p
+
+
+def _ear_flick(u: float, center: float, half_w: float) -> float:
+    d = abs(u - center)
+    return 0.36 * (0.5 + 0.5 * math.cos(math.pi * d / half_w)) if d < half_w else 0.0
+
+
+def a_box_sit(t):
+    u = t % 1.0
+    br = osc(u)
+    p = _box_sit_base(breathe=br)
+    p["neck"] = (10.0 + 1.2 * math.sin(2.0 * math.pi * u), 5.0 * osc(u), 0.0)
+    p["head"] = (10.0 + 2.5 * osc(u, 0.25), -14.0 + 22.0 * osc(u), 6.0 * osc(u, 0.15))
+    p["ears"] = -0.18 + _ear_flick(u, 0.28, 0.06) + _ear_flick(u, 0.74, 0.05)
+    p["eyes"] = blink(u, 0.48, 0.62, ramp=0.06)
+    return p
+
+
+def _box_crouch_outside(rx: float = -0.345, ryaw: float = -28.0, coil: float = 0.0, head_roll: float = 0.0) -> dict:
+    """Compact upright sit-crouch outside the -X wall eyeing the box rim (tail curled safely up/+Y)."""
+    p = stand()
+    p["root"] = (rx, 0.0, 0.0, ryaw)
+    p["hips"] = (-0.095, 0.138 - 0.008 * coil, -40.0 - 4.0 * coil)
+    p["pelvis"] = 16.0
+    p["spine"] = [(-2.0, 0.0), (10.0, 0.0), (14.0, 0.0)]
+    p["neck"] = (8.0 + 4.0 * coil, 4.0, 0.0)
+    p["head"] = (4.0 - 8.0 * coil, -6.0, head_roll)
+    p["ears"] = -0.25 - 0.05 * coil
+    for leg, sgn in (("fL", 1), ("fR", -1)):
+        set_paw(p, leg, 0.048, 0.012, pitch=0.0, y=0.030 * sgn, joint=(-0.026, 0.0, 0.032))
+    for leg, sgn in (("hL", 1), ("hR", -1)):
+        set_paw(p, leg, -0.112, 0.014, pitch=0.0, y=0.038 * sgn, joint=(-0.056, 0.0, 0.028))
+    # Tail curled UP (+pitch) and toward +Y (-yaw) behind haunch so fx stays cleanly inside >= 0.095
+    p["tail"] = [(44.0, -30.0), (28.0, -32.0), (18.0, -24.0), (10.0, -16.0), (4.0, -10.0), (0.0, -6.0)]
+    p["fur_lag"] = (0.0, 0.0, 0.0)
+    return p
+
+
+def _step_paws(p: dict, u_walk: float, pairs: tuple, lift: float = 0.032) -> None:
+    """Apply two gentle stepping paw lifts over u_walk in [0, 1], keeping toes above z=0."""
+    for legs, start, dur in pairs:
+        s = max(0.0, min(1.0, (u_walk - start) / dur))
+        if 0.0 < s < 1.0:
+            arc = math.sin(math.pi * s)
+            for leg in legs:
+                x, y, z, pt = p["paws"][leg]
+                p["paws"][leg] = (x, y, z + lift * arc, pt - 16.0 * arc)
+
+
+def _box_hop_pose(
+    rx: float, rz: float, ryaw: float, hip_pitch: float,
+    f_local: tuple[float, float, float], h_local: tuple[float, float, float],
+    neck_p: float, head_p: float, tail_p: tuple[float, ...],
+    fur_lag: tuple[float, float, float], box_scale: float = 1.0,
+) -> dict:
+    p = _box_crouch_outside(rx=rx, ryaw=ryaw)
+    p["root"] = (rx, rz, 0.0, ryaw)
+    p["hips"] = (-0.095, 0.155, hip_pitch)
+    p["pelvis"] = 12.0
+    p["spine"] = [(-2.0, 0.0), (6.0, 0.0), (8.0, 0.0)]
+    p["neck"] = (neck_p, 0.0, 0.0)
+    p["head"] = (head_p, -6.0, 0.0)
+    p["ears"] = 0.10
+    for leg, sgn in (("fL", 1), ("fR", -1)):
+        set_paw(p, leg, f_local[0] + (0.010 if sgn < 0 else 0.0), f_local[1], pitch=f_local[2],
+                y=0.030 * sgn, joint=(-0.024, 0.0, 0.032))
+    for leg, sgn in (("hL", 1), ("hR", -1)):
+        set_paw(p, leg, h_local[0] + (-0.010 if sgn < 0 else 0.0), h_local[1], pitch=h_local[2],
+                y=0.038 * sgn, joint=(-0.048, 0.0, 0.038))
+    p["tail"] = [(a, -22.0 if i > 0 else -16.0) for i, a in enumerate(tail_p)]
+    p["fur_lag"] = fur_lag
+    p["props"] = {"box": _box_prop(box_scale)}
+    return p
+
+
+def _piecewise_catmull(poses: list[dict], ts: tuple[float, ...], x: float) -> dict:
+    """Evaluate Catmull-Rom spline with phantom endpoint extensions over monotonic ts."""
+    pts = [poses[0], *poses, poses[-1]]
+    ext_ts = (2.0 * ts[0] - ts[1], *ts, 2.0 * ts[-1] - ts[-2])
+    i = max(j for j in range(1, len(ext_ts) - 2) if ext_ts[j] <= x)
+    return _catmull(pts[i - 1 : i + 3], ext_ts[i - 1 : i + 3], x)
+
+
+def a_box_sit_in(t):
+    """Stand -> step back as box grows -> curious crouch -> hop cleanly over rim -> cozy box_sit(0)."""
+    u = t * N_BOX_IN / (N_BOX_IN - 1)
+    if u <= 1e-9:
+        return stand()
+    if u >= 1.0 - 1e-9:
+        return a_box_sit(0.0)
+
+    box_spec = None
+    if u >= 0.12:
+        sc = 1.0 if u >= 0.28 else 0.02 + 0.98 * ease((u - 0.12) / 0.16)
+        box_spec = _box_prop(sc)
+
+    crouch0 = _box_crouch_outside(rx=-0.345, ryaw=-28.0, coil=0.0)
+    land = blend(_box_sit_base(), _box_crouch_outside(rx=BOX_CAT_RX, ryaw=BOX_YAW, coil=0.7), 0.25)
+    land["root"] = (BOX_CAT_RX, 0.0, 0.0, BOX_YAW)
+    land["hips"] = (-0.095, 0.108, -46.0)
+    land["tail"] = list(_box_sit_base()["tail"])
+    land["props"] = {"box": _box_prop(1.0)}
+
+    if u <= 0.26:
+        s_in = u / 0.26
+        st = stand()
+        p = blend(st, crouch0, ease(s_in))
+        k_rx = ease(max(0.0, (s_in - 0.12) / 0.88))
+        k_yaw = ease(min(1.0, s_in * 1.4))
+        k_tail = ease(min(1.0, s_in * 2.2))
+        p["root"] = (-0.345 * k_rx, 0.0, 0.0, -28.0 * k_yaw)
+        p["tail"] = blend(st["tail"], crouch0["tail"], k_tail)
+        _step_paws(p, s_in, ((("fR", "hL"), 0.04, 0.44), (("fL", "hR"), 0.46, 0.46)))
+    elif u <= 0.40:
+        s = (u - 0.26) / 0.14
+        if s < 0.5:
+            tilt = 10.0 * math.sin(math.pi * (s / 0.5))
+            p = _box_crouch_outside(rx=-0.345, ryaw=-28.0, coil=0.15 * ease(s / 0.5), head_roll=tilt)
+        else:
+            p = _box_crouch_outside(rx=-0.345, ryaw=-28.0, coil=0.15 + 0.85 * ease((s - 0.5) / 0.5))
+    elif u <= 0.80:
+        v = (u - 0.40) / 0.40
+        coil = _box_crouch_outside(rx=-0.345, ryaw=-28.0, coil=1.0)
+        coil["props"] = {"box": _box_prop(1.0)}
+        launch = _box_hop_pose(-0.30, 0.19, -29.0, -34.0, (0.05, 0.14, -22.0), (-0.13, 0.03, 28.0),
+                               18.0, 8.0, (38.0, 22.0, 12.0, 6.0, 0.0, -4.0), (-0.12, 0.0, -0.10))
+        apex = _box_hop_pose(-0.16, 0.33, -32.0, -18.0, (0.05, 0.10, 14.0), (-0.11, 0.10, 22.0),
+                             10.0, 6.0, (34.0, 18.0, 8.0, 2.0, -2.0, -4.0), (-0.18, 0.0, 0.02))
+        drop_in = _box_hop_pose(0.020, 0.18, -35.0, -42.0, (0.04, 0.04, 6.0), (-0.10, 0.06, 14.0),
+                                10.0, 10.0, (26.0, 2.0, 2.0, 2.0, 0.0, 0.0), (-0.08, 0.0, 0.08))
+        drop_in["tail"] = [(26.0, 68.0), (2.0, 52.0), (2.0, 38.0), (2.0, 26.0), (0.0, 18.0), (0.0, 12.0)]
+        p = _piecewise_catmull([coil, launch, apex, drop_in, land], (0.0, 0.20, 0.50, 0.78, 1.0), v)
+    else:
+        p = blend(land, a_box_sit(0.0), ease((u - 0.80) / 0.20))
+
+    if box_spec is not None:
+        p["props"] = {"box": box_spec}
+    else:
+        p.pop("props", None)
+    return p
+
+
+def a_box_sit_out(t):
+    """box_sit(0) -> rise & spring cleanly over rim -> land outside -> box shrinks -> step back to stand()."""
+    u = t * N_BOX_OUT / (N_BOX_OUT - 1)
+    if u <= 1e-9:
+        return a_box_sit(0.0)
+    if u >= 1.0 - 1e-9:
+        return stand()
+
+    box_spec = None
+    if u < 0.78:
+        sc = 1.0 if u <= 0.62 else 1.0 - 0.98 * ease((u - 0.62) / 0.16)
+        box_spec = _box_prop(sc)
+
+    prep = _box_sit_base()
+    prep["root"] = (BOX_CAT_RX, 0.0, 0.0, -42.0)
+    prep["hips"] = (-0.095, 0.125, -42.0)
+    prep["neck"] = (10.0, -6.0, 0.0)
+    prep["head"] = (8.0, -10.0, 0.0)
+
+    if u <= 0.16:
+        p = blend(a_box_sit(0.0), prep, ease(u / 0.16))
+    elif u <= 0.56:
+        v = (u - 0.16) / 0.40
+        rise = _box_hop_pose(0.018, 0.24, -48.0, -34.0, (0.05, 0.10, -10.0), (-0.11, 0.10, 22.0),
+                             12.0, 8.0, (32.0, 18.0, 8.0, 2.0, -2.0, -4.0), (0.08, 0.0, -0.08))
+        rise["tail"] = [(34.0, 6.0), (16.0, 4.0), (10.0, 0.0), (4.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+        apex = _box_hop_pose(-0.16, 0.34, -42.0, -16.0, (0.05, 0.10, 14.0), (-0.11, 0.11, 22.0),
+                             10.0, 6.0, (34.0, 18.0, 8.0, 2.0, -2.0, -4.0), (0.16, 0.0, 0.02))
+        desc = _box_hop_pose(-0.32, 0.20, -30.0, -30.0, (0.05, 0.06, -8.0), (-0.11, 0.06, 10.0),
+                             10.0, 4.0, (38.0, 22.0, 12.0, 6.0, 0.0, -4.0), (0.10, 0.0, 0.08))
+        land = _box_crouch_outside(rx=-0.345, ryaw=-28.0, coil=0.75)
+        land["props"] = {"box": _box_prop(1.0)}
+        p = _piecewise_catmull([prep, rise, apex, desc, land], (0.0, 0.22, 0.52, 0.80, 1.0), v)
+    elif u <= 0.72:
+        land = _box_crouch_outside(rx=-0.345, ryaw=-28.0, coil=0.75)
+        ready = _box_crouch_outside(rx=-0.345, ryaw=-28.0, coil=0.05)
+        p = blend(land, ready, ease((u - 0.56) / 0.16))
+    else:
+        ready = _box_crouch_outside(rx=-0.345, ryaw=-28.0, coil=0.05)
+        st = stand()
+        w = (u - 0.72) / 0.28
+        p = blend(ready, st, ease(w))
+        k_tail = ease(max(0.0, (w - 0.45) / 0.55))
+        p["tail"] = blend(ready["tail"], st["tail"], k_tail)
+        _step_paws(p, w, ((("fR", "hL"), 0.06, 0.44), (("fL", "hR"), 0.48, 0.46)))
+
+    if box_spec is not None:
+        p["props"] = {"box": box_spec}
+    else:
+        p.pop("props", None)
+    return p
+
+
+# ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
 
@@ -835,6 +1069,7 @@ ANIMS: dict[str, tuple[int, callable]] = {
     "click_happy_hop": (87, a_click_happy_hop),
     "click_belly_roll": (224, a_click_belly_roll),
     "click_holy_blessing": (267, a_click_holy_blessing),
+    "box_sit": (N_BOX_SIT, a_box_sit),
 }
 
 
@@ -936,6 +1171,8 @@ TRANSITIONS: dict[str, tuple[int, callable]] = {
     "dragged_out": (N_DROP, a_dragged_out),
     "turn_stand": (N_TURN_STAND, lambda t: _turn(stand(), t * N_TURN_STAND / (N_TURN_STAND - 1), (("fR", 0.0, 0.4), ("hL", 0.2, 0.4), ("fL", 0.4, 0.4), ("hR", 0.6, 0.4)))),
     "turn_sit": (N_TURN_SIT, lambda t: _turn(sit(), t * N_TURN_SIT / (N_TURN_SIT - 1), (("fR", 0.05, 0.45), ("fL", 0.5, 0.45)))),
+    "box_sit_in": (N_BOX_IN, a_box_sit_in),
+    "box_sit_out": (N_BOX_OUT, a_box_sit_out),
 }
 for _name, _m in MOVING_LEADS.items():
     _n, _fn = ANIMS[_name]

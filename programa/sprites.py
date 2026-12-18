@@ -39,14 +39,14 @@ HANG_TOP_GRIP_Y: float = 0.0612  # front paws of "hang_top", which hold on to th
 # fractions of the frame width, facing right. The rest of the frame is transparent margin that may hang off the screen.
 VISIBLE_X: dict[str, tuple[float, float]] = {
     "climb_edge": (0.158, 0.755),  # right: front paws on the wall
-    "climb_edge_in": (0.112, 0.847),  # right: the nose, before rearing up
+    "climb_edge_in": (0.112, 0.852),  # right: the nose, before rearing up
     "corner_stretch": (0.071, 0.857),  # left: rump and tail
     "edge_peek": (0.082, 0.852),  # right: the nose
-    "hang_top_in": (0.219, 0.776),  # right: the paws, letting go of the wall for the top
+    "hang_top_in": (0.219, 0.781),  # right: the paws, letting go of the wall for the top
     "jump": (0.077, 0.857),  # both: thrown against the wall
     "edge_react": (0.071, 0.842),
     "scratch_edge": (0.148, 0.796),  # right: the claws
-    "turn_stand": (0.112, 0.852),  # left: the tail, once turned away from the wall
+    "turn_stand": (0.112, 0.857),  # left: the tail, once turned away from the wall
 }
 
 ANIMATION_KEYS: tuple[str, ...] = (

@@ -1,6 +1,6 @@
 # GatoMatz 🐈
 
-Um gato Maine Coon em 3D que mora na área de trabalho do Windows. Ele passeia, dorme, se lambe, brinca com novelo, caça borboleta, escala o canto da tela, pula sobre a barra de tarefas e reage ao seu mouse.
+Um gato Maine Coon em 3D que mora na área de trabalho do Windows. Ele passeia, dorme, se lambe, brinca com novelo, caça borboleta, escala o canto da tela, espia da borda, entra na caixa de papelão, pula sobre a barra de tarefas e reage ao seu mouse.
 
 <p align="center"><img src="documentos/gatomatz.webp" alt="Seis animações do GatoMatz: andando, brincando com novelo, caçando borboleta, se lambendo, amassando pãozinho e dormindo" width="588"></p>
 
@@ -21,20 +21,24 @@ Para Windows 10 ou 11 (64 bits). É um arquivo só, não precisa instalar nada:
 |---|---|
 | Passar o mouse no gato | Ele ronrona, se espreguiça, fica curioso ou tenta pegar o cursor |
 | Clicar no gato | Ele mia, pula, mostra a barriga ou dá uma bênção felina |
-| Segurar e arrastar | Você carrega o gato; ao soltar, ele cai de pé |
+| Segurar e arrastar | Ele balança pendurado na sua mão e vai encostando as patas quando você o abaixa até o chão |
+| Soltar no ar | Ele cai e se vira para cair de pé |
+| Jogar com o mouse | Ele voa com o embalo e bate na borda da tela |
+| Sacudir | Ele fica tonto |
+| Mexer o mouse perto do chão | Às vezes ele se abaixa, mira e dá o bote no cursor |
 | Botão direito no gato | Abre o menu |
 | Clicar no ícone perto do relógio | Chama o gato para a frente das janelas, ou manda de volta |
 
 No menu você escolhe:
 
-- **Modo**: passear pela tela toda ou ficar só no chão da tela
+- **Modo**: passear pela tela toda ou ficar só no chão da tela. Na tela toda, ele também anda em cima das janelas abertas e se pendura no topo
 - **Tamanho**: pequeno, médio, grande ou automático
 - **Fluidez**: 24, 30, 60, 120 ou 144 quadros por segundo (menos quadros gasta menos processador)
 - **Ficar Parado**, **Mostrar falas** e **Iniciar com o Windows**
 
 **Para remover:** desligue *Iniciar com o Windows*, escolha *Fechar gatinho* e apague o `GatoMatz.exe`. As preferências ficam em `%APPDATA%\GatoMatz`, que também pode ser apagada.
 
-O GatoMatz não usa a internet e não coleta nenhum dado.
+O GatoMatz não usa a internet e não coleta nenhum dado. Para andar em cima das janelas, ele só olha a posição delas, nunca o título nem o conteúdo.
 
 ## O que tem em cada pasta
 
@@ -70,7 +74,7 @@ Arquivos do `programa/`:
 - `sprites.py`: lê os quadros de `imagens/` só quando são necessários
 - `ui_menu.py`, `win_tray.py`, `win_window.py`, `win_screen.py`: menu, ícone perto do relógio, janela e barra de tarefas
 
-O gato tem 26 animações e 39 transições, feitas a 144 quadros por segundo no Blender 5.3. Para gerar as imagens de novo:
+O gato tem 34 animações e 46 transições, feitas a 144 quadros por segundo no Blender 5.3. Para gerar as imagens de novo:
 
 ```bat
 blender -b --factory-startup --python-exit-code 1 -P estudio-3d/cat3d.py -- anims estudio-3d/renders 272 64

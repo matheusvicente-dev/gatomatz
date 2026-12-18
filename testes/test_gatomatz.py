@@ -461,7 +461,7 @@ class TestSpritesContract(unittest.TestCase):
             frames = sprites.build_all_sprites(size_name)
             for anim, (left, right) in sprites.VISIBLE_X.items():
                 boxes = [f.getchannel("A").point(lambda a: 255 * (a > 40)).getbbox() for f in frames[anim]["right"]]
-                slack = 0.5 if px == 196 else 2.0  # measured on the 196 px pack; the others are resized copies
+                slack = 0.5 if px == 196 else 3.0  # measured on the 196 px pack; resizing fades the whisker tips
                 self.assertAlmostEqual(min(b[0] for b in boxes), left * px, delta=slack, msg=f"{px}px {anim} left")
                 self.assertAlmostEqual(max(b[2] for b in boxes), right * px, delta=slack, msg=f"{px}px {anim} right")
 

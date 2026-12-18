@@ -787,7 +787,7 @@ class TestCatBrainV2Contract(unittest.TestCase):
             self.assertIn(st.facing, ("left", "right"))
             self.assertGreaterEqual(st.x, paws - sprite_w - 1)
             self.assertLessEqual(st.x, metrics.screen_w - paws + 1)
-            self.assertGreaterEqual(st.y, 0)
+            self.assertGreaterEqual(st.y, -round(sprites.HANG_TOP_GRIP_Y * sprite_h))  # hanging from the very top
             self.assertLessEqual(st.y, metrics.screen_h - ground_px)
             observed.add(st.anim)
             if step == 599:
@@ -887,7 +887,7 @@ class TestCatBrainV2Contract(unittest.TestCase):
             st = cat.tick(0.1)
             self.assertGreaterEqual(st.x, paws - sprite_w - 1)
             self.assertLessEqual(st.x, metrics.screen_w - paws + 1)
-            self.assertGreaterEqual(st.y, 0)
+            self.assertGreaterEqual(st.y, -round(sprites.HANG_TOP_GRIP_Y * sprite_h))  # hanging from the very top
             self.assertLessEqual(st.y, metrics.screen_h - ground_px)
             observed.add(st.anim)
             if st.anim in ("edge_peek", "edge_react", "scratch_edge", "corner_stretch") and cat._auto_phase == st.anim:
@@ -2000,6 +2000,66 @@ class TestFloorOnlyGravityAndCaptureFixes(unittest.TestCase):
             for _ in range(144):  # the hand stops before it lets go
                 body.tick(1 / 144)
             self.assertEqual("dizzy" in {s.anim for s in self._let_go(cat, body)}, dizzy, f"{hertz} Hz")
+
+    def test_cat_lands_on_an_open_window_and_falls_when_it_goes(self) -> None:
+        import sprites
+
+        window = (700, 1300, 600, 7)
+        for mode, stands in (("roam_all", True), ("taskbar_only", False)):
+            cat, body = self._hold_in_mid_air()
+            cat.set_mode(mode)
+            cat.update_window_ledges((window,) if cat.uses_windows else ())
+            cat.on_drag_end()
+            while cat.airborne:
+                st = body.tick(1 / 144)
+            paws = st.y + round(196 * sprites.FLOOR_Y_RATIO)
+            self.assertEqual(paws, 600 if stands else 1080, mode)
+            for _ in range(144 * 4 if stands else 0):  # strolls or rests, never off the edge
+                st = body.tick(1 / 144)
+                cat.update_window_ledges((window,))
+                if cat._window is None:
+                    break  # had enough: leapt down by itself
+                self.assertEqual(st.y + round(196 * sprites.FLOOR_Y_RATIO), 600)
+            if cat._window is not None:
+                cat.update_window_ledges(())  # minimised
+                self.assertEqual(cat._override_kind, "fall")
+                while cat.airborne:
+                    st = body.tick(1 / 144)
+                self.assertEqual(st.y + round(196 * sprites.FLOOR_Y_RATIO), 1080)
+
+    def test_edges_behind_other_windows_do_not_count_for_a_cat_drawn_behind_them(self) -> None:
+        from win_screen import _ledges_from_windows as ledges
+
+        work, win, back = (0, 0, 1920, 1040), (200, 400, 1000, 900, 7), (0, 0, 600, 1000, 0)
+        self.assertEqual(ledges([win, back], work, 100), ((200, 1000, 400, 7),))
+        self.assertEqual(ledges([win, back], work, 100, behind=True), ((600, 1000, 400, 7),))
+        self.assertEqual(ledges([win, (0, 400, 1920, 1000, 0)], work, 100, behind=True), ((200, 1000, 400, 7),))
+
+    def test_climb_to_the_top_hangs_by_the_paws_then_drops_to_the_floor(self) -> None:
+        import brain
+        import sprites
+        from transitions import Transitions
+
+        for side in ("left", "right"):
+            cat = brain.CatBrain(self._make_metrics(), 196, 196)
+            cat.set_mode("roam_all")
+            body = Transitions(cat)
+            cat.x, cat.y, cat._edge_side = cat._wall_x("climb_edge_in", side=side), 300.0, side
+            cat._enter_desktop_climb()
+            cat._to_the_top, cat._climb_target_y = True, cat._hang_y()
+            seen, last = [], None
+            while not seen or cat._auto_phase != "taskbar_sit" or cat.airborne:
+                st = body.tick(1 / 144)
+                if st.anim == "hang_top":
+                    self.assertEqual(st.y + round(196 * sprites.HANG_TOP_GRIP_Y), 0)
+                if last is not None:
+                    self.assertLessEqual(abs(st.x - last.x), 3, f"{last.anim} -> {st.anim}")
+                    self.assertLessEqual(abs(st.y - last.y), 8, f"{last.anim} -> {st.anim}")
+                seen.append(st.anim)
+                last = st
+                self.assertLess(len(seen), 144 * 40, "never came down")
+            order = list(dict.fromkeys(seen))
+            self.assertEqual(order[order.index("hang_top_in"):][:4], ["hang_top_in", "hang_top", "hang_top_out", "jump"])
 
     def test_held_cat_swings_under_the_cursor_and_settles(self) -> None:
         import math

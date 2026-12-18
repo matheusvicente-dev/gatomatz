@@ -545,16 +545,23 @@ MIN_LEDGE_WINDOW_W = 120
 MIN_LEDGE_SEGMENT_W = 60
 
 
+def _cut(segs: list[tuple[int, int]], left: int, right: int) -> list[tuple[int, int]]:
+    """``segs`` without the part between ``left`` and ``right``."""
+    return [p for sl, sr in segs for p in ((sl, min(sr, left)), (max(sl, right), sr)) if p[1] > p[0]]
+
+
 def _ledges_from_windows(
     windows: list[tuple[int, int, int, int, int]],
     work: tuple[int, int, int, int],
     band_h: int,
+    behind: bool = False,
 ) -> tuple[tuple[int, int, int, int], ...]:
     """Walkable ``(left, right, top, hwnd)`` segments, sorted by top, from window rects in z-order.
 
     ``windows`` holds ``(left, top, right, bottom, hwnd)``, topmost first; hwnd 0 marks a window
     that only covers others. An edge loses every part a higher window covers, on the edge itself
     or in the ``band_h`` pixels above it where the cat stands; it is clipped to ``work``.
+    ``behind``: the cat is drawn behind every window, so lower ones hide it in that band too.
     """
     wl, wt, wr, wb = work
     out: list[tuple[int, int, int, int]] = []
@@ -564,17 +571,20 @@ def _ledges_from_windows(
         segs = [(max(l, wl), min(r, wr))]
         for ol, ot, or_, ob, _ in windows[:i]:
             if ot <= t and ob > t - band_h:
-                segs = [p for sl, sr in segs for p in ((sl, min(sr, ol)), (max(sl, or_), sr)) if p[1] > p[0]]
+                segs = _cut(segs, ol, or_)
+        for ol, ot, or_, ob, _ in windows[i + 1 :] if behind else ():
+            if ot < t and ob > t - band_h:
+                segs = _cut(segs, ol, or_)
         out += [(sl, sr, t, hwnd) for sl, sr in segs if sr - sl >= MIN_LEDGE_SEGMENT_W]
     return tuple(sorted(out, key=lambda s: (s[2], s[0])))
 
 
-def get_window_ledges(metrics: ScreenMetrics, band_h: int) -> tuple[tuple[int, int, int, int], ...]:
+def get_window_ledges(metrics: ScreenMetrics, band_h: int, behind: bool = False) -> tuple[tuple[int, int, int, int], ...]:
     """Top edges of open app windows: ``(left, right, top, hwnd)`` in app pixels, sorted by top.
 
     Ignores this app's windows, hidden/minimized/cloaked ones, click-through overlays and the
     shell. Only real app windows give edges (not tool windows, owned popups or maximized ones),
-    but every visible window hides the edges below it.
+    but every visible window hides the edges below it, and all of them hide a cat ``behind`` them.
     """
     if _dwmapi is None:
         return ()
@@ -606,4 +616,4 @@ def get_window_ledges(metrics: ScreenMetrics, band_h: int) -> tuple[tuple[int, i
         frame = (round(v * scale) for v in (rect.left, rect.top, rect.right, rect.bottom))
         windows.append((*frame, h if walkable else 0))
     work = (metrics.work_left, metrics.work_top, metrics.work_right, metrics.work_bottom)
-    return _ledges_from_windows(windows, work, band_h)
+    return _ledges_from_windows(windows, work, band_h, behind)

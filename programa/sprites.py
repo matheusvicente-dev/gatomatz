@@ -32,6 +32,8 @@ DEFAULT_SIZE: str = "medium"
 GROUND_Y_RATIO: float = 0.95
 FLOOR_Y_RATIO: float = 0.9516  # lowest paw pixel; the camera is level, so all four paws stand on this row
 
+HANG_TOP_GRIP_Y: float = 0.0612  # front paws of "hang_top", which hold on to the top of the screen
+
 # Visible body (alpha > 40) of the poses that touch a screen edge: (first, last + 1) column over all their frames, as
 # fractions of the frame width, facing right. The rest of the frame is transparent margin that may hang off the screen.
 VISIBLE_X: dict[str, tuple[float, float]] = {
@@ -39,6 +41,7 @@ VISIBLE_X: dict[str, tuple[float, float]] = {
     "climb_edge_in": (0.112, 0.847),  # right: the nose, before rearing up
     "corner_stretch": (0.071, 0.852),  # left: rump and tail
     "edge_peek": (0.082, 0.852),  # right: the nose
+    "hang_top_in": (0.219, 0.776),  # right: the paws, letting go of the wall for the top
     "jump": (0.077, 0.857),  # both: thrown against the wall
     "edge_react": (0.077, 0.842),
     "scratch_edge": (0.148, 0.796),  # right: the claws

@@ -29,6 +29,7 @@ _HOME: dict[str, str] = {
 }
 _STILL = frozenset({"idle_sit", "taskbar_rest"})  # never far from their rest pose, so they can be left at any frame
 _HELD = frozenset({"drag_lift", "dragged"})  # one pose axis the brain moves along with the cursor
+_FALL_LEADS = {"dragged_out": 88, "hang_top_out": 90}  # clips played while already falling, and the jump frame they end at
 CUT_FADE_SEC = 0.12
 SEAM_FADE_SEC = 0.025  # between nearly equal poses: both nose-on halves of a turn, or any two moments of dangling
 _HURRY = 1.6  # speed-up when the user is waiting for an answer to a click or hover
@@ -69,10 +70,10 @@ class Transitions:
             state.bubble_text = None  # it belongs to the action the cat is still on its way to
         shown, idx, side = self._shown
         let_go = shown == "dragged" and frame[0] == "dragged_out"
-        if shown == "dragged_out":
-            shown, idx = "jump", 88  # where that clip ends
+        if shown in _FALL_LEADS:
+            shown, idx = "jump", _FALL_LEADS[shown]
         landed_early = shown == frame[0] == "jump" and abs(frame[1] - idx) > max(8.0, 2.2 * dt * MASTER_FPS)
-        cut_dive = shown == "jump" and self._shown[0] == "dragged_out" and frame[0] not in ("dragged_out", "jump")
+        cut_dive = shown == "jump" and self._shown[0] in _FALL_LEADS and frame[0] not in (self._shown[0], "jump")
         if (self._cut or landed_early or cut_dive) and not let_go:
             state.dissolve = CUT_FADE_SEC
         elif let_go or frame[2] != side:
@@ -117,6 +118,14 @@ class Transitions:
             self._cut = True  # grabbed: dissolves into drag_lift wherever the lift is
             if old_anim == "dragged" and anim == "jump":
                 self._clips.append(_Clip(_clip_frames("dragged_out", facing), STAND, facing))
+            elif old_anim == "hang_top" and anim == "jump":
+                self._cut = 8 < self._shown[1] < ANIM_FRAME_COUNTS[old_anim] - 8  # lets go as a swing ends, if it can
+                self._clips.append(_Clip(_clip_frames("hang_top_out", facing), STAND, facing))
+            return
+        if old_anim == "climb_edge" and anim == "hang_top" and not self._clips:
+            self._pos = 0.5  # from the wall straight to the top, at the end of the climbing cycle
+            frames = _clip_frames(old_anim, side)[self._shown[1] + 1 :] + _clip_frames("hang_top_in", side)
+            self._clips.append(_Clip(frames, STAND, side))
             return
 
         if self._clips:
@@ -147,7 +156,7 @@ class Transitions:
         """Plans changed on the way: keep only what gets the cat to a rest pose."""
         clip = self._clips[0]
         self._clips.clear()
-        if clip.frames[0][0] == "dragged_out":
+        if clip.frames[0][0] in _FALL_LEADS:
             self._pos = 0.5
             self._cut = True
             return STAND, clip.facing

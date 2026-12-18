@@ -33,13 +33,14 @@ from sprites import (
 )
 from transitions import Transitions
 from ui_menu import DarkContextMenu, MenuState
-from win_screen import get_live_taskbar_icon_zones, get_screen_metrics, is_desktop_foreground
+from win_screen import get_live_taskbar_icon_zones, get_screen_metrics, get_window_ledges, is_desktop_foreground
 from win_tray import SystemTrayIcon, TrayState, claim_single_instance
 from win_window import WindowController
 
 DRAG_THRESHOLD_PX = 6
 METRICS_REFRESH_SEC = 3.0
 TASKBAR_POLL_INTERVAL_SEC = 0.10
+STANDING_HEIGHT = 0.5  # of the sprite: free room the cat needs above a window to stand on it
 Z_SYNC_INTERVAL_SEC = 0.15
 
 BUBBLE_POP_SEC = 0.14
@@ -859,6 +860,10 @@ class GatoMatzApp:
                 self.metrics.screen_w, self.metrics.screen_h
             )
             self.brain.update_taskbar_zones(tb_visible, tb_top, tb_zones)
+            if self.brain.uses_windows:
+                # Unless summoned the cat is drawn behind the windows: only edges with the desktop above them show it.
+                band = int(self.sprite_h * STANDING_HEIGHT)
+                self.brain.update_window_ledges(get_window_ledges(self.metrics, band, behind=not self.summoned))
 
         z_sync_due = now - self._last_z_sync_time >= Z_SYNC_INTERVAL_SEC
         if z_sync_due:

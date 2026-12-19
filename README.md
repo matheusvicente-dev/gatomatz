@@ -31,7 +31,7 @@ Para Windows 10 ou 11 (64 bits). É um arquivo só, não precisa instalar nada:
 
 No menu você escolhe:
 
-- **Modo**: passear pela tela toda ou ficar só no chão da tela. Na tela toda, ele também anda em cima das janelas abertas e se pendura no topo
+- **Modo**: passear pela tela toda ou ficar só no chão da tela. Nos dois, ele pula em cima das janelas abertas; na tela toda, também se pendura no topo
 - **Tamanho**: pequeno, médio, grande ou automático
 - **Fluidez**: 24, 30, 60, 120 ou 144 quadros por segundo (menos quadros gasta menos processador)
 - **Ficar Parado**, **Mostrar falas** e **Iniciar com o Windows**

@@ -464,6 +464,11 @@ class TestSpritesContract(unittest.TestCase):
                 slack = 0.5 if px == 196 else 3.0  # measured on the 196 px pack; resizing fades the whisker tips
                 self.assertAlmostEqual(min(b[0] for b in boxes), left * px, delta=slack, msg=f"{px}px {anim} left")
                 self.assertAlmostEqual(max(b[2] for b in boxes), right * px, delta=slack, msg=f"{px}px {anim} right")
+            for k, (left, right) in enumerate(sprites.DRAG_LIFT_VISIBLE_X):
+                box = frames["drag_lift"]["right"][4 * k].getchannel("A").point(lambda a: 255 * (a > 40)).getbbox()
+                self.assertAlmostEqual(box[0], left * px, delta=slack + 0.5, msg=f"{px}px drag_lift[{4 * k}] left")
+                self.assertAlmostEqual(box[2], right * px, delta=slack + 0.5, msg=f"{px}px drag_lift[{4 * k}] right")
+            self.assertEqual(4 * k, sprites.ANIM_FRAME_COUNTS["drag_lift"] - 1)
 
     def test_animation_speed_is_the_same_at_every_fps_option(self) -> None:
         import brain
@@ -1762,7 +1767,7 @@ class TestFloorOnlyGravityAndCaptureFixes(unittest.TestCase):
             body = Transitions(cat)
             last = None
             seen: set[str] = set()
-            for n in range(144 * 240):
+            for n in range(144 * 480):
                 if seed == 3 and rng.random() < 0.002:
                     mx = int(cat.x + rng.uniform(0, 196))
                     rng.choice((cat.on_click, cat.on_hover_enter, cat.on_hover_move))(mx, int(cat.y))
@@ -2009,16 +2014,17 @@ class TestFloorOnlyGravityAndCaptureFixes(unittest.TestCase):
         import sprites
 
         window = (700, 1300, 600, 7)
-        for mode, stands in (("roam_all", True), ("taskbar_only", False)):
+        for mode in ("roam_all", "taskbar_only"):
             cat, body = self._hold_in_mid_air()
             cat.set_mode(mode)
-            cat.update_window_ledges((window,) if cat.uses_windows else ())
+            self.assertTrue(cat.uses_windows)
+            cat.update_window_ledges((window,))
             cat.on_drag_end()
             while cat.airborne:
                 st = body.tick(1 / 144)
             paws = st.y + round(196 * sprites.FLOOR_Y_RATIO)
-            self.assertEqual(paws, 600 if stands else 1080, mode)
-            for _ in range(144 * 4 if stands else 0):  # strolls or rests, never off the edge
+            self.assertEqual(paws, 600, mode)
+            for _ in range(144 * 4):  # strolls or rests, never off the edge
                 st = body.tick(1 / 144)
                 cat.update_window_ledges((window,))
                 if cat._window is None:
@@ -2030,6 +2036,175 @@ class TestFloorOnlyGravityAndCaptureFixes(unittest.TestCase):
                 while cat.airborne:
                     st = body.tick(1 / 144)
                 self.assertEqual(st.y + round(196 * sprites.FLOOR_Y_RATIO), 1080)
+
+    def test_floor_only_cat_leaps_onto_windows_and_back_and_never_floats(self) -> None:
+        import random
+
+        import brain
+        import sprites
+        from transitions import Transitions
+
+        paws, window = round(196 * sprites.FLOOR_Y_RATIO), (700, 1300, 600, 7)
+        for windows in ((window,), ()):
+            cat = brain.CatBrain(self._make_metrics(), 196, 196)
+            cat.set_mode("taskbar_only")
+            body, rng, was_on, was, landed, left = Transitions(cat), random.Random(3), False, "", 0, 0
+            for n in range(144 * 480):
+                if n % 14 == 0:
+                    cat.update_window_ledges(windows)
+                if rng.random() < 0.002:  # petted at any moment, mid-leap included
+                    rng.choice((cat.on_click, cat.on_hover_enter))(int(cat.x) + 100, int(cat.y) + 120)
+                x = cat.x
+                st = body.tick(1 / 144)
+                if cat._auto_phase in ("jump_to_desktop", "jump_to_taskbar"):
+                    self.assertLessEqual(abs(cat.x - x), 6.0, "flew across the screen")
+                on = cat._window is not None
+                if on and not was_on:
+                    landed += 1
+                    self.assertEqual(was, "jump")  # leaps up and lands: no popping up there
+                left += was_on and not on
+                was_on, was = on, st.anim
+                if st.anim not in ("jump", "hunt_pounce_in", "click_happy_hop"):
+                    self.assertIn(st.y + paws, (600, 1080) if windows else (1080,), f"floating in {st.anim}")
+            if windows:
+                self.assertGreaterEqual(min(landed, left), 2)
+            else:
+                self.assertEqual(landed, 0)
+
+        cat.update_window_ledges((window,))
+        cat.x = 100.0
+        self.assertFalse(cat._can_leap(), "leaps at a window on the other side of the screen")
+        self.assertTrue(cat._go_for_a_window())  # walks up to it instead
+        self.assertEqual(cat._auto_phase, "taskbar_walk")
+        self.assertTrue(600 < cat._move_target_x < 1300)
+        cat.x = 500.0
+        self.assertTrue(cat._can_leap())
+        cat._start_jump_to_desktop()
+        while cat._window is None:
+            body.tick(1 / 144)
+        cat.set_mode("roam_all")
+        cat.set_mode("taskbar_only")  # the menu does not knock it off the window
+        self.assertEqual((cat._window, cat.airborne), (window, False))
+
+    def _leaping(self, phase: str):
+        """A floor-only cat that has just decided to leap onto a window, or down from it, and is still getting up."""
+        import brain
+        from transitions import Transitions
+
+        cat = brain.CatBrain(self._make_metrics(), 196, 196)
+        cat.set_mode("taskbar_only")
+        cat.update_window_ledges(((700, 1300, 600, 7),))
+        body = Transitions(cat)
+        for _ in range(30):
+            body.tick(1 / 144)
+        cat._start_jump_to_desktop()
+        if phase == "jump_to_taskbar":
+            while cat._window is None:
+                body.tick(1 / 144)
+            cat._enter_pose("desktop_sit", "taskbar_rest", 9.0)
+            for _ in range(400):
+                body.tick(1 / 144)
+            cat._start_jump_to_taskbar()
+        for _ in range(5):
+            body.tick(1 / 144)
+        self.assertEqual((cat._auto_phase, cat._held), (phase, True))
+        return cat, body
+
+    def test_leaps_to_and_from_windows_survive_interruptions(self) -> None:
+        import sprites
+
+        for phase in ("jump_to_desktop", "jump_to_taskbar"):
+            cat, _ = self._leaping(phase)
+            cat.on_click(int(cat.x) + 100, int(cat.y) + 120)
+            self.assertEqual(cat._override_kind, "click", f"ignored while getting up for {phase}")
+
+        cat, _ = self._leaping("jump_to_taskbar")
+        cat.update_window_ledges(())  # closed under a cat that was about to leap down
+        self.assertEqual(cat._override_kind, "fall")
+
+        for phase in ("jump_to_desktop", "jump_to_taskbar"):
+            cat, body = self._leaping(phase)
+            y = cat.y
+            while abs(cat.y - y) < 60:
+                body.tick(1 / 144)
+            cat.on_summon()
+            self.assertEqual((cat._override_kind, cat.bubble_text), ("fall", "Oi! Me chamou?"))
+
+        cat, body = self._grab_on_floor()[:2]
+        cat.on_drag_end()
+        cat.on_click(int(cat.x) + 100, int(cat.y) + 120)
+        cat.anim, cat.y = "click_happy_hop", cat._hop_base_y - 28.0  # called at the top of a hop
+        cat.on_summon()
+        self.assertEqual(cat.y, cat._ledge_y())
+
+        cat, body = self._leaping("jump_to_desktop")
+        cat.update_metrics(cat.metrics, 150, 150)  # "auto" size, on the way up and again while strolling there
+        while cat._window is None:
+            body.tick(1 / 144)
+        self.assertEqual(round(cat.y) + round(150 * sprites.FLOOR_Y_RATIO), 600)
+        cat._start_linear_move("desktop_walk", "walk", 900.0, cat.y, 132.0)
+        cat.update_metrics(cat.metrics, 196, 196)
+        for _ in range(200):
+            body.tick(1 / 144)
+            if cat._auto_phase == "desktop_walk":
+                self.assertEqual(round(cat.y) + round(196 * sprites.FLOOR_Y_RATIO), 600)
+
+    def test_cat_let_go_at_the_edge_lands_on_the_taskbar_icons_there(self) -> None:
+        for up in (0, 25, 60, 200):
+            cat, body, (mx, my) = self._grab_on_floor()
+            cat.update_taskbar_zones(True, 1040, ((0, 1036, 500, 1080),))
+            for k in range(1, 73):
+                cat.on_drag_move(round(mx * (1 - k / 72)), my - 110 - up)
+                body.tick(1 / 144)
+            cat.on_drag_end()
+            for _ in range(144):
+                body.tick(1 / 144)
+            self.assertEqual((cat.y, cat.airborne), (cat._floor_y_for_x(cat.x), False), f"let go {up} px up")
+            self.assertLess(cat.y, cat._ledge_y())  # on the icons, not beside them
+            self.assertGreaterEqual(cat.x, -0.078 * 196, "left behind the edge")
+
+    def test_held_cat_reaches_both_screen_edges_and_steps_off_them_when_let_go(self) -> None:
+        import sprites
+
+        frames = sprites.build_all_sprites("large")
+
+        def gap(st, side: str) -> int:
+            """Columns between the body drawn and the screen edge; negative where the edge cuts it."""
+            img = frames[st.anim][st.facing][st.frame_idx].getchannel("A")
+            if round(st.tilt_deg, 1):
+                canvas = Image.new("L", (596, 596))
+                canvas.paste(img, (200, 200))
+                img = canvas.rotate(st.tilt_deg, Image.Resampling.BILINEAR, center=(200 + st.pivot[0], 200 + st.pivot[1]))
+            off = (img.width - 196) // 2
+            box = img.point(lambda a: 255 * (a > 40)).getbbox()
+            return st.x + box[0] - off if side == "left" else 1920 - (st.x + box[2] - off)
+
+        for facing in ("right", "left"):
+            for side, edge in (("left", 0), ("right", 1919)):
+                cat, body = self._hold_in_mid_air(facing)
+                mx, my = cat._cursor
+                for k in range(1, 73):
+                    cat.on_drag_move(round(mx + (edge - mx) * k / 72), round(my))
+                    st = body.tick(1 / 144)
+                    self.assertGreaterEqual(gap(st, side), -1, f"{facing} {side}: swings through the edge")
+                for _ in range(144 * 3):
+                    st = body.tick(1 / 144)
+                self.assertAlmostEqual(gap(st, side), 0, delta=1, msg=f"{facing} {side}: stops short of the edge")
+                last = st
+                for n, st in enumerate(self._let_go(cat, body)):
+                    self.assertGreaterEqual(gap(st, side), -10 if n < 18 else -2, f"{facing} {side}: {st.anim} cut by the edge")
+                    self.assertLessEqual(abs(st.x - last.x), 20, f"{facing} {side}: jumped sideways")
+                    self.assertNotEqual(st.bubble_text, "Pof!")
+                    last = st
+
+        cat, body = self._hold_in_mid_air()  # thrown from the edge into the screen: nothing to bump into
+        cat.on_drag_move(0, 300)
+        for _ in range(144):
+            body.tick(1 / 144)
+        for k in range(1, 22):
+            cat.on_drag_move(13 * k, 300)
+            body.tick(1 / 144)
+        self.assertNotIn("Pof!", {st.bubble_text for st in self._let_go(cat, body) if st.x < 900})
 
     def test_edges_behind_other_windows_do_not_count_for_a_cat_drawn_behind_them(self) -> None:
         from win_screen import _ledges_from_windows as ledges

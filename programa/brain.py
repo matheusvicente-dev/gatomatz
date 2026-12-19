@@ -9,6 +9,7 @@ import random
 from sprites import (
     ANIM_FRAME_COUNTS,
     DRAG_LIFT_PIVOTS,
+    DRAG_LIFT_VISIBLE_X,
     EDGE_HIDE_HEAD_X,
     FLOOR_Y_RATIO,
     HANG_CENTRE_OF_MASS,
@@ -68,6 +69,7 @@ _HORIZONTAL_LOCOMOTION_PHASES: frozenset[str] = _LINEAR_MOVE_PHASES | frozenset(
 _OFFSCREEN_PHASES = frozenset({"edge_hide_approach", "edge_hide", "edge_hide_return"})
 # Off the floor or behind the screen edge, where a reaction pose would not fit.
 _BUSY_PHASES = _OFFSCREEN_PHASES | {"desktop_climb", "desktop_hang_top", "pounce"}
+_LEAP_PHASES = frozenset({"jump_to_desktop", "jump_to_taskbar"})
 
 VALID_MODES: tuple[str, ...] = ("roam_all", "taskbar_only")
 Ledge = tuple[int, int, int, int]  # top edge of an open app window: left, right, y, window handle
@@ -77,6 +79,8 @@ HUNT_NEAR, HUNT_FAR, HUNT_HIGH = 0.7, 3.2, 1.6  # reach sideways and above the f
 PREY_RESTS_SEC = 2.0  # a pointer that has not moved for this long is no prey
 PEEK_SLIDE_SEC = 0.35  # sliding the head out from behind the screen edge, and back
 WINDOW_CHANCE = 0.6  # leaps off the floor that aim at an open window, when there is one to stand on
+LEAP_FAR = 2.0  # sideways reach, in sprites, of a floor-only cat leaping at a window: it walks up to the others
+LEAP_CHANCE = 0.2  # of a floor-only cat going for an open window, whenever it picks something to do
 HANG_CHANCE = 0.45  # climbs that go all the way up, to hang from the top of the screen
 HOVER_COOLDOWN_SEC = 1.6
 
@@ -198,6 +202,7 @@ TWIST_SEC = ANIM_FRAME_COUNTS["fall_twist"] / MASTER_FPS  # turning over in the 
 WALL_BOUNCE = 0.25  # speed kept after hitting the screen edge
 BONK_SPEED, BONK_DIZZY_SPEED = 500.0, 1000.0  # px/s into the wall that hurts, and that leaves the cat dizzy
 SLIDE_SEC = 0.06  # skid after a thrown landing
+OFF_WALL_RATE = 20.0  # 1/s: let go against the screen edge, the cat makes room as fast as its body opens out
 SHAKE_SPEED = 600.0  # px/s sideways that counts as shaking once it reverses
 SHAKES_TO_DIZZY, SHAKES_FORGOTTEN_PER_SEC = 5.0, 2.0
 DIZZY_SEC = 2.0 * ANIM_FRAME_COUNTS["dizzy"] / MASTER_FPS
@@ -389,6 +394,7 @@ class CatBrain:
         self._legs, self._legs_v = 0.0, 0.0  # angle the legs and tail point at
         self.tilt = 0.0
         self.pivot = (0.0, 0.0)
+        self._off_wall = False  # let go, and maybe still too close to the screen edge for a pose wider than hanging
         self._cursor_was = (0.0, 0.0)  # last tick
         self._hand_v = (0.0, 0.0)  # smoothed cursor velocity while held
         self._shakes, self._shake_side = 0.0, 0.0
@@ -462,9 +468,18 @@ class CatBrain:
 
     def _clamp_wall_x(self, val: float) -> float:
         """Like _clamp_x, but lets the transparent margin of a pose at the wall hang off the screen (climbing hangs furthest)."""
-        if self._auto_phase in _OFFSCREEN_PHASES:
+        if self._auto_phase in _OFFSCREEN_PHASES or self._dragging or self._off_wall:  # these mind the edge themselves
             return max(-float(self.sprite_w), min(float(self.metrics.screen_w), float(val)))
         return max(self._wall_x("climb_edge", side="left"), min(self._wall_x("climb_edge", side="right"), float(val)))
+
+    def _leap_x(self, x: float) -> float:
+        """Closest sprite x to ``x`` where a standing or leaping cat is not cut by the screen edge."""
+        left, right = (self._wall_x("jump", self.facing == side, side) for side in ("left", "right"))
+        return max(left, min(right, x))
+
+    def _stand_x(self) -> float:
+        """Sprite x whose floor counts: let go against the screen edge, the cat is about to step off it."""
+        return self._leap_x(self.x) if self._off_wall else self.x
 
     def _clamp_pos(self) -> None:
         self.x = self._clamp_wall_x(self.x)
@@ -503,8 +518,21 @@ class CatBrain:
 
     @property
     def uses_windows(self) -> bool:
-        """Whether the cat may stand on open windows: only while it roams the whole screen."""
-        return self.mode == "roam_all" and not self.stationary
+        """Whether the cat may stand on open windows: whenever it moves around, in either mode."""
+        return not self.stationary
+
+    def _landing_x(self, window: Ledge) -> tuple[float, float]:
+        """Sprite x range where a leap from here may land on ``window``; may be empty."""
+        left, right = self._ledge_x_bounds(window)
+        far = LEAP_FAR * self.sprite_w if self.mode == "taskbar_only" else math.inf
+        return max(left, self.x - far), min(right, self.x + far)
+
+    def _roomy_windows(self) -> list[Ledge]:
+        return [s for s in self._ledges if self._landing_x(s)[0] < self._landing_x(s)[1]]
+
+    def _can_leap(self) -> bool:
+        """Whether there is anywhere to jump to from the floor: in floor-only mode, just the open windows."""
+        return self.mode == "roam_all" or bool(self._roomy_windows())
 
     def update_window_ledges(self, ledges: tuple[Ledge, ...]) -> None:
         """Refresh the open windows; one that moved, or was minimised, closed or covered, drops the cat on it."""
@@ -512,7 +540,7 @@ class CatBrain:
         self._ledges = ledges = tuple(s for s in ledges if s[2] >= highest)
         if self._window is None or self.airborne:
             return
-        self._window = next((s for s in ledges if s[2:] == self._window[2:] and self._is_over(s, self.x)), None)
+        self._window = next((s for s in ledges if s[2:] == self._window[2:] and self._is_over(s, self._stand_x())), None)
         if self._window is None:
             self._start_fall()
             self._set_bubble("Ué?!", 1.0)
@@ -592,6 +620,11 @@ class CatBrain:
         return self._dragging or self._override_kind in ("fall", "taskbar_hop")
 
     @property
+    def _busy(self) -> bool:
+        """Where a reaction pose would not fit. A cat still getting up for a leap has time for one."""
+        return self._auto_phase in _BUSY_PHASES or (self._auto_phase in _LEAP_PHASES and not self._held)
+
+    @property
     def reacting(self) -> bool:
         """Answering a click or a hover."""
         return self._override_kind in ("click", "hover")
@@ -666,7 +699,7 @@ class CatBrain:
         ):
             self._edge_was_desktop = False
             self._desktop_steps_left = 0
-            if not self.stationary and not self._dragging:
+            if not self.stationary and not self._dragging and self._window is None:
                 if not self._is_on_ledge():
                     self._start_fall()
                 elif (
@@ -733,6 +766,9 @@ class CatBrain:
         """Bring the cat to a welcoming pose and clamp/move inside screen bounds."""
         self.summoned = True
         self._come_out()
+        self._off_wall = False
+        if self._override_kind == "click" and self.anim == "click_happy_hop":
+            self.y = self._clamp_y(self._hop_base_y)
         if target_x is not None or target_y is not None:
             self._window = None
         if target_x is not None:
@@ -754,6 +790,10 @@ class CatBrain:
         self._set_anim("click_meow")
         self._set_bubble("Oi! Me chamou?", 1.8)
         self._emit_particles(_INTERACTION_SPECS["click_meow"][2] + (("heart", 0.88, 0.70, 5.0, -9.0, 1.35, None),))
+        grounded = self._window is not None or self.y >= self._floor_y_for_x(self.x) - 3.0
+        if self.mode == "taskbar_only" and not self.stationary and not grounded:
+            self._start_fall()  # called in the middle of a leap: answers on the way down
+            self._set_bubble("Oi! Me chamou?", 1.8)
 
     def _come_out(self) -> None:
         """Called while hiding behind the screen edge: _clamp_pos may bring the cat back at once."""
@@ -806,7 +846,7 @@ class CatBrain:
             self._dragging
             or self._hover_cooldown > 0.0
             or self._override_kind in ("click", "fall", "taskbar_hop")
-            or self._auto_phase in _BUSY_PHASES  # hanging on the screen edge, where a reaction pose would be cut
+            or self._busy  # hanging on the screen edge, where a reaction pose would be cut
         ):
             return self._last_hover_kind
 
@@ -829,7 +869,7 @@ class CatBrain:
     def on_click(self, mouse_x: int, mouse_y: int) -> str:
         """Immediately trigger a shuffled non-repeating click interaction."""
         answering = self._override_kind == "click" and (self._held or self.y < self._hop_base_y - 3.0)
-        if answering or self._auto_phase in _BUSY_PHASES or self._override_kind in ("fall", "taskbar_hop"):  # on its way to a pose, or off the floor
+        if answering or self._busy or self._override_kind in ("fall", "taskbar_hop"):  # on its way to a pose, or off the floor
             return self._click_bag._last or CLICK_INTERACTIONS[0]
         self._face_toward(float(mouse_x))
         chosen = self._click_bag.next()
@@ -850,6 +890,7 @@ class CatBrain:
     def on_drag_start(self, mouse_x: int, mouse_y: int) -> None:
         """Take the cat by the scruff: from standing (drag_lift frame 0), whatever it was doing."""
         self._dragging = True
+        self._off_wall = False
         self._window = None
         self._auto_phase = "taskbar_sit"
         self._fall_vy = 0.0
@@ -879,6 +920,15 @@ class CatBrain:
         (x0, y0), (x1, y1) = DRAG_LIFT_PIVOTS[i : i + 2]
         x = _lerp(x0, x1, f - i)
         return self.sprite_w * (x if self.facing == "right" else 1.0 - x), self.sprite_h * _lerp(y0, y1, f - i)
+
+    def _held_body(self, lift: float) -> tuple[float, float]:
+        """First and last column of the visible body in sprite px at drag_lift progress ``lift``, mirrored facing left."""
+        f = lift * (len(DRAG_LIFT_VISIBLE_X) - 1)
+        i = min(int(f), len(DRAG_LIFT_VISIBLE_X) - 2)
+        left, right = (_lerp(a, b, f - i) for a, b in zip(*DRAG_LIFT_VISIBLE_X[i : i + 2]))
+        if self.facing == "left":
+            left, right = 1.0 - right, 1.0 - left
+        return left * self.sprite_w, right * self.sprite_w
 
     def _grip(self, lift: float) -> tuple[float, float]:
         """Sprite px under the cursor: the scruff plus what is left of the grab offset, gone once hanging."""
@@ -916,7 +966,7 @@ class CatBrain:
         """Lifted by the cursor: the sprite stays on the floor until the paws leave it, then hangs and swings."""
         self._feel_hand(dt)
         mx, my = self._cursor
-        floor = self._floor_y_for_x(mx - self._grip(self.lift)[0])
+        floor = self._floor_y_for_x(self._leap_x(mx - self._grip(self.lift)[0]))
         target = self._lift_target(my - floor)
         hanging = self.lift >= 1.0 and target >= 1.0
         self._hang = max(0.0, min(1.0, self._hang + (dt if hanging else -dt) / HANG_FADE_SEC))
@@ -924,7 +974,8 @@ class CatBrain:
             target = 1.0  # the legs come back to the plain hang (drag_lift's last frame) before the paws reach down
         self.lift += max(-dt / LIFT_SEC, min(dt / LIFT_SEC, target - self.lift))
         hx, hy = self._grip(self.lift)
-        self.x = self._clamp_x(mx - hx)
+        left, right = self._held_body(self.lift)
+        self.x = max(-left, min(self.metrics.screen_w - right, mx - hx))  # the body, not its transparent margin, stops at the edge
         self.y = self._clamp_y(min(floor, my - hy))
         self.pivot = self._scruff(self.lift)
         self._swing(dt, (self.x + self.pivot[0], self.y + self.pivot[1]))
@@ -952,18 +1003,26 @@ class CatBrain:
             self._bob, self._bob_v, self._legs, self._legs_v = (px, py + length), (0.0, 0.0), 0.0, 0.0
             self._swing_angle = 0.0
             return
+        # The screen edge is a wall for the paws too: the closer it is, the less they swing that way.
+        left, right = self._held_body(1.0)
+        reach = (FLOOR_Y_RATIO - hy) * self.sprite_h
+        low = -math.asin(max(0.0, min(1.0, (self.x + left) / reach)))
+        high = math.asin(max(0.0, min(1.0, (self.metrics.screen_w - self.x - right) / reach)))
         steps = math.ceil(dt * 240.0)  # short steps keep long frames stable too
         for k in range(1, steps + 1):
             h = dt / steps
             qx, qy = ax + (px - ax) * k / steps, ay + (py - ay) * k / steps
             (bx, by), (vx, vy) = self._bob, self._bob_v
             angle = math.atan2(bx + vx * h - qx, by + (vy + JUMP_GRAVITY * h) * h - qy)
-            self._swing_angle = angle = max(-SWING_MAX, min(SWING_MAX, angle))
+            self._swing_angle = angle = max(-SWING_MAX, low, min(SWING_MAX, high, angle))
             nx, ny = qx + length * math.sin(angle), qy + length * math.cos(angle)
             keep = 1.0 - SWING_DAMPING * h
             self._bob, self._bob_v = (nx, ny), ((nx - bx) / h * keep, (ny - by) / h * keep)
             self._legs_v += (LEG_SPRING * (angle - self._legs) - LEG_DAMPING * self._legs_v) * h
-            self._legs += self._legs_v * h
+            legs = self._legs + self._legs_v * h
+            self._legs = max(low, min(high, legs))
+            if self._legs != legs:
+                self._legs_v = 0.0
 
     def _start_fall(self) -> None:
         """Initiate a straight-down gravity fall onto whatever is below at current X."""
@@ -1000,18 +1059,16 @@ class CatBrain:
     def _fly(self, dt: float) -> None:
         """Sideways part of a fall: stopped by the screen edge, the side of the taskbar icons or the end of a window."""
         x = self.x + self._fall_vx * dt
-        wall = max(
-            self._wall_x("jump", self.facing == "left", "left"),
-            min(self._wall_x("jump", self.facing == "right", "right"), x),
-        )
+        wall = self._leap_x(x)
         step = self._support(wall)[0] - self.y
         landed = self._land_left > 0.0
         if step < -2.0 or (landed and step > 2.0):
             self._fall_vx = 0.0
             return
-        reach = max(160.0, abs(self._fall_vx)) * dt  # a wider pose than the last one eases off the edge
+        # A wider pose than the last one eases off the edge.
+        reach = max(160.0, abs(self._fall_vx), OFF_WALL_RATE * abs(wall - self.x) if self._off_wall else 0.0) * dt
         self.x += max(-reach, min(reach, wall - self.x))
-        if wall == x:
+        if (x - wall) * self._fall_vx <= 0.0:  # not against the edge, or on its way out of there
             return
         hit, self._fall_vx = abs(self._fall_vx), 0.0 if landed else -WALL_BOUNCE * self._fall_vx
         if hit >= BONK_SPEED and not landed:
@@ -1023,7 +1080,7 @@ class CatBrain:
     def _fall(self, dt: float) -> None:
         """Fall, or fly if thrown, onto the floor; then a cushioned landing before sitting down."""
         self._fly(dt)
-        ledge, window = self._support(self.x)
+        ledge, window = self._support(self._stand_x())
         if self._land_left > 0.0 and ledge > self.y + 2.0:
             self._land_left = 0.0  # what it landed on is gone
         if self._land_left > 0.0:
@@ -1033,7 +1090,7 @@ class CatBrain:
             self._jump_frame = _jump_frame_at(_lerp(8.0, self._land_phase, max(0.0, self._land_left) / JUMP_LAND_SEC))
             if self._land_left <= 0.0:
                 self._override_kind = None
-                self._on_icon_perch = self._icon_zone_overlap_top(self.x) is not None
+                self._on_icon_perch = self._icon_zone_overlap_top(self._stand_x()) is not None
                 self._enter_floor_rest(1.3)
             return
         if self.anim == "fall_twist" and self.frame_idx >= ANIM_FRAME_COUNTS["fall_twist"] - 1:
@@ -1077,6 +1134,7 @@ class CatBrain:
         if not self._dragging:
             return
         self._dragging = False
+        self._off_wall = True
         self._clamp_pos()
 
         if self.stationary:
@@ -1087,11 +1145,12 @@ class CatBrain:
                 self._enter_stationary_pose(initial=True)
             return
 
-        self.y = min(self.y, self._floor_y_for_x(self.x))
-        ledge, window = self._support(self.x)
+        x = self._stand_x()
+        self.y = min(self.y, self._floor_y_for_x(x))
+        ledge, window = self._support(x)
         if ledge - self.y <= 3.0 and math.hypot(*self._hand_v) < THROW_SPEED:
             self.y, self._window = ledge, window
-            self._on_icon_perch = self._icon_zone_overlap_top(self.x) is not None
+            self._on_icon_perch = self._icon_zone_overlap_top(x) is not None
             self._enter_floor_rest(1.2)
             return
 
@@ -1382,7 +1441,7 @@ class CatBrain:
         )
 
     def _enter_loaf_knead(self, on_desktop: bool = False) -> None:
-        if self.mode == "taskbar_only":
+        if self.mode == "taskbar_only" and self._window is None:
             on_desktop = False
         if not on_desktop:
             self._settle_on_floor()
@@ -1400,10 +1459,11 @@ class CatBrain:
         top, bottom = self._desktop_y_bounds()
         tx = self._rng.uniform(left + 20.0, max(left + 20.0, right - 20.0))
         ty = self._rng.uniform(top, bottom)
-        roomy = [s for s in self._ledges if self._ledge_x_bounds(s)[0] < self._ledge_x_bounds(s)[1]]
-        self._leap_window = self._rng.choice(roomy) if roomy and self._rng.random() < WINDOW_CHANCE else None
+        roomy = self._roomy_windows()
+        aim = bool(roomy) and (self.mode == "taskbar_only" or self._rng.random() < WINDOW_CHANCE)
+        self._leap_window = self._rng.choice(roomy) if aim else None
         if self._leap_window is not None:
-            tx, ty = self._rng.uniform(*self._ledge_x_bounds(self._leap_window)), self._leap_window[2] - self._ground_px()
+            tx, ty = self._rng.uniform(*self._landing_x(self._leap_window)), self._leap_window[2] - self._ground_px()
         self._move_start_x = self.x
         self._move_start_y = self.y
         self._move_target_x = self._clamp_x(tx)
@@ -1417,11 +1477,23 @@ class CatBrain:
         self._desktop_steps_left = self._rng.randint(4, 6)
         self._set_anim("jump")
 
+    def _go_for_a_window(self) -> bool:
+        """Leap at an open window in reach, or else walk up to the closest one; False if none has room for the cat."""
+        if self._roomy_windows():
+            self._start_jump_to_desktop()
+            return True
+        spots = [max(left, min(right, self.x)) for left, right in map(self._ledge_x_bounds, self._ledges) if left < right]
+        if not spots:
+            return False
+        self._settle_on_floor()
+        x = min(spots, key=lambda spot: abs(spot - self.x))
+        self._start_linear_move("taskbar_walk", "walk", x, self.y, TASKBAR_WALK_SPEED)  # it may leap once there
+        return True
+
     def _start_jump_to_taskbar(self) -> None:
-        if self.mode == "taskbar_only":
+        if self.mode == "taskbar_only" and self._window is None:
             self._start_fall()
             return
-        self._window = None
         left, right = self._work_x_bounds()
         tx = self._clamp_x(max(left, min(right, self.x + self._rng.uniform(-160.0, 160.0))))
         ty = self._floor_y_for_x(tx)
@@ -1459,7 +1531,7 @@ class CatBrain:
         if self.stationary:
             self._enter_stationary_pose(initial=True)
             return
-        if self.mode == "taskbar_only" or self._desktop_steps_left <= 0:
+        if self._desktop_steps_left <= 0 or (self.mode == "taskbar_only" and self._window is None):
             self._start_jump_to_taskbar()
             return
 
@@ -1554,11 +1626,14 @@ class CatBrain:
             self._enter_pose("taskbar_hunt", "hunt_wiggle", loops * ANIM_FRAME_COUNTS["hunt_wiggle"] / MASTER_FPS)
             return
 
+        if self.mode == "taskbar_only" and self._ledges and self._rng.random() < LEAP_CHANCE and self._go_for_a_window():
+            return
+
         if self._rng.random() < 0.55:
             action = self._taskbar_action_bag.next()
-            if action == "jump_to_desktop" and self.mode != "roam_all":
+            if action == "jump_to_desktop" and not self._can_leap():
                 action = self._taskbar_action_bag.next()
-            if action == "jump_to_desktop" and self.mode == "roam_all":
+            if action == "jump_to_desktop" and self._can_leap():
                 self._start_jump_to_desktop()
                 return
             if action == "edge_peek":
@@ -1647,7 +1722,7 @@ class CatBrain:
         elif self._auto_phase == "edge_hide":
             self._walk_back_inward("edge_hide_return", False)
         elif self._auto_phase == "taskbar_walk":
-            if self.mode == "roam_all" and self._rng.random() < 0.45:
+            if self._can_leap() and self._rng.random() < 0.45:
                 self._start_jump_to_desktop()
             else:
                 self._enter_taskbar_sit()
@@ -1694,6 +1769,7 @@ class CatBrain:
                 if self._window is None:
                     self._start_fall()
                     return
+                self.y = float(self._window[2] - self._ground_px())  # the sprite may have changed size on the way
             self._pick_next_desktop_phase()
         elif self._auto_phase == "desktop_climb_approach":
             self._enter_desktop_climb()
@@ -1752,7 +1828,9 @@ class CatBrain:
             eased = _ease_cubic_trapezoid(linear_progress)
             self.x = self._move_start_x + (self._move_target_x - self._move_start_x) * eased
             self.gait = (eased * self._gait_total, self._gait_total)
-            if self._edge_was_desktop or self._auto_phase in ("desktop_walk", "desktop_trot"):
+            if self._window is not None:
+                self.y = float(self._window[2] - self._ground_px())
+            elif self._edge_was_desktop or self._auto_phase in ("desktop_walk", "desktop_trot"):
                 self.y = self._move_start_y + (self._move_target_y - self._move_start_y) * eased
         elif self._auto_phase == "desktop_climb":
             eased = _ease_cubic_trapezoid(linear_progress)
@@ -1768,6 +1846,8 @@ class CatBrain:
         elif self._auto_phase in ("jump_to_desktop", "jump_to_taskbar", "pounce"):
             u, self.y, self._jump_frame = _jump_sample(linear_progress * self._phase_duration, self._jump_plan)
             self.x = _lerp(self._move_start_x, self._move_target_x, u)
+            if u > 0.0:  # until it takes off, the window it stands on may still close or move
+                self._window = None
         elif self._auto_phase == "taskbar_sleep":
             self._sleep_zzz_timer -= dt
             if self._sleep_zzz_timer <= 0.0:
@@ -1825,6 +1905,7 @@ class CatBrain:
         if hold:
             self._anim_time, self.frame_idx = 0.0, self._jump_frame or 0  # it starts once the pose is reached
             self._follow_floor()
+            self._make_room(dt)
             self._clamp_pos()
             return self._snapshot()
 
@@ -1878,7 +1959,7 @@ class CatBrain:
                 self._override_kind = None
                 if self.stationary:
                     self._enter_stationary_pose(initial=True)
-                elif self.mode == "taskbar_only":
+                elif self.mode == "taskbar_only" and self._window is None:
                     self._edge_was_desktop = False
                     ledge_here = self._floor_y_for_x(self.x)
                     if self.y < ledge_here - 3.0:
@@ -1891,7 +1972,12 @@ class CatBrain:
                     self._desktop_steps_left = max(1, self._desktop_steps_left)
                     self._pick_next_desktop_phase()
         else:
-            if self.mode == "taskbar_only" and not self.stationary:
+            on_window_trip = (
+                self._window is not None
+                or self._auto_phase == "jump_to_taskbar"
+                or (self._auto_phase == "jump_to_desktop" and self._leap_window is not None)
+            )
+            if self.mode == "taskbar_only" and not self.stationary and not on_window_trip:
                 self._edge_was_desktop = False
                 ledge_here = self._floor_y_for_x(self.x)
                 if self.y < ledge_here - 3.0 and not self._on_icon_perch and self._auto_phase != "pounce":
@@ -1909,15 +1995,26 @@ class CatBrain:
                 self._step_autonomous(dt)
 
         self._follow_floor()
+        self._make_room(dt)
         self._clamp_pos()
         self._advance_frame(dt)
 
         return self._snapshot()
 
+    def _make_room(self, dt: float) -> None:
+        """Set down against the screen edge: step off it while the hanging body opens out. A fall does it in _fly."""
+        if not self._off_wall or self._override_kind == "fall":
+            return
+        margin = VISIBLE_X["jump"][0] * self.sprite_w  # the narrower one, so it may turn round there too
+        room = max(-margin, min(self._max_x() + margin, self.x)) - self.x
+        self.x += room * min(1.0, OFF_WALL_RATE * dt)
+        self._off_wall = abs(room) > 0.5
+
     def _follow_floor(self) -> None:
         """Hop onto the taskbar icons when they show up underfoot, and back down when they go or the cat leaves them."""
         if (
             not self._dragging
+            and not self._off_wall
             and self._override_kind is None
             and not self._edge_was_desktop
             and not self._auto_phase.startswith("desktop_")

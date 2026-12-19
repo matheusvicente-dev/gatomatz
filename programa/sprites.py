@@ -142,6 +142,11 @@ DRAG_LIFT_PIVOTS: tuple[tuple[float, float], ...] = tuple((0.7036, y) for y in (
     0.3431, 0.3330, 0.3227, 0.3123, 0.3018, 0.2911, 0.2803, 0.2694, 0.2583, 0.2472,
     0.2358, 0.2244, 0.2128, 0.2011, 0.1892, 0.1772, 0.1651, 0.1529, 0.1405,
 ))
+# Visible body (first, last + 1 column, as in VISIBLE_X) at every 4th drag_lift frame: a hanging cat is narrow and off-centre.
+DRAG_LIFT_VISIBLE_X: tuple[tuple[float, float], ...] = (
+    (0.112, 0.842), (0.112, 0.842), (0.112, 0.847), (0.117, 0.837), (0.122, 0.832), (0.133, 0.832), (0.148, 0.832),
+    (0.168, 0.832), (0.194, 0.837), (0.260, 0.842), (0.367, 0.847), (0.495, 0.852), (0.587, 0.852),
+)
 HANG_CENTRE_OF_MASS: tuple[float, float] = (0.7196, 0.4653)  # alpha centroid of "dragged" frame 16
 
 # In-between clips (TRANSITIONS in estudio-3d/anims.py); transitions.py decides when each one plays.

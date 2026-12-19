@@ -2,7 +2,7 @@
 
 Um gato Maine Coon em 3D que mora na área de trabalho do Windows. Ele passeia, dorme, se lambe, brinca com novelo, caça borboleta, escala o canto da tela, espia da borda, entra na caixa de papelão, pula sobre a barra de tarefas e reage ao seu mouse.
 
-<p align="center"><img src="documentos/gatomatz.webp" alt="Seis animações do GatoMatz: andando, brincando com novelo, caçando borboleta, se lambendo, amassando pãozinho e dormindo" width="588"></p>
+<p align="center"><img src="documentos/gatomatz.webp" alt="Seis animações do GatoMatz: pendurado no topo da tela, entrando e saindo da caixa de papelão, caçando borboleta, andando, brincando com novelo e dormindo" width="588"></p>
 
 ## Baixar
 

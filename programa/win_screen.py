@@ -229,6 +229,35 @@ def _overlay_zones_above_taskbar(
     return zones
 
 
+def _guest_zones_inside_taskbar(
+    tb_hwnd: int,
+    tb_top: int,
+    tb_bottom: int,
+    screen_w: int,
+) -> list[tuple[int, int, int, int]]:
+    """Rects of visible windows other programs embedded in the taskbar (e.g. Taskbar Media Player).
+
+    UI Automation only lists Explorer's own buttons, and these are not above the taskbar either.
+    """
+    zones: list[tuple[int, int, int, int]] = []
+    pid, r = wintypes.DWORD(), wintypes.RECT()
+    _user32.GetWindowThreadProcessId(tb_hwnd, ctypes.byref(pid))
+    shell_pid = pid.value
+    h = None
+    for _ in range(64):  # guard against siblings changing order while walking
+        h = _user32.FindWindowExW(tb_hwnd, h, None, None)
+        if not h:
+            break
+        _user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        if pid.value in (shell_pid, _OWN_PID) or not _user32.IsWindowVisible(h):
+            continue
+        if _user32.GetWindowRect(h, ctypes.byref(r)):
+            left, right = max(0, int(r.left)), min(screen_w, int(r.right))
+            if 16 <= right - left <= screen_w // 2:
+                zones.append((left, tb_top, right, tb_bottom))
+    return zones
+
+
 # --- Real taskbar button rects via UI Automation (what screen readers use) -------------------
 # Win11's XAML taskbar no longer updates the legacy MSTaskListWClass rect, so app icons are read
 # from UIA on a background thread (a scan costs ~20ms; too slow for the 10 Hz UI poll).
@@ -337,8 +366,8 @@ def get_live_taskbar_icon_zones(
     """Detect whether a revealed Windows taskbar shows icon clusters and return their rects.
 
     Returns ``(revealed, taskbar_top, icon_zones)`` where ``icon_zones`` covers ONLY
-    the occupied icon strips (Start + app icons, right-corner system tray/clock, and small
-    topmost windows drawn over the strip such as media mini players), leaving empty
+    the occupied icon strips (Start + app icons, right-corner system tray/clock, and other
+    programs' small windows inside or over the strip, such as media mini players), leaving empty
     translucent margins free so the desktop cat walks on the true floor there.
     """
     spans = _live_button_spans()  # also starts the UIA worker before the first reveal
@@ -398,7 +427,8 @@ def get_live_taskbar_icon_zones(
             est_l = max(0, (screen_w - est_w) // 2)
             zones.append((est_l, tb_top, min(screen_w, est_l + est_w), tb_bottom))
 
-    # 3. Small topmost windows painted over the strip (mini players, widgets)
+    # 3. Other programs' windows inside the strip or painted over it (mini players, widgets)
+    zones.extend(_guest_zones_inside_taskbar(int(tb_hwnd), tb_top, tb_bottom, screen_w))
     zones.extend(_overlay_zones_above_taskbar(int(tb_hwnd), tb_top, tb_bottom, screen_w))
 
     return (True, tb_top, _merge_horizontal_zones(zones))

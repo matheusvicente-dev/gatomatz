@@ -9,6 +9,7 @@ import sys
 import time
 import tkinter as tk
 import unittest
+from unittest import mock
 
 from PIL import Image, ImageChops, ImageOps
 
@@ -508,6 +509,42 @@ class TestWinScreenAndNoWindowEnumeration(unittest.TestCase):
         self.assertEqual(len(live_rect), 4)
         self.assertIsInstance(win_screen.is_desktop_foreground(), bool)
         self.assertIsInstance(win_screen.is_foreground_fullscreen(metrics.screen_w, metrics.screen_h), bool)
+
+    def test_windows_of_other_programs_inside_the_taskbar_count_as_icons(self) -> None:
+        import win_screen
+
+        shell, other = 10, 20
+        children = {  # hwnd: (owner pid, visible, left, right); every one is 48 px high
+            1: (other, True, 1421, 1630),
+            2: (shell, True, 900, 1000),  # Explorer's own are read elsewhere
+            3: (other, False, 200, 400),  # e.g. the player closed to the tray
+            4: (win_screen._OWN_PID, True, 500, 600),
+            5: (other, True, 0, 1920),  # covers the whole bar: not an icon
+            6: (other, True, 1700, 1705),
+        }
+        order = list(children)
+
+        class FakeUser32:
+            @staticmethod
+            def FindWindowExW(_parent, after, _cls, _title):
+                return next(iter(order[order.index(after) + 1 :] if after else order), None)
+
+            @staticmethod
+            def GetWindowThreadProcessId(hwnd, pid):
+                pid._obj.value = children[hwnd][0] if hwnd in children else shell
+
+            @staticmethod
+            def IsWindowVisible(hwnd):
+                return children[hwnd][1]
+
+            @staticmethod
+            def GetWindowRect(hwnd, rect):
+                rect._obj.left, rect._obj.right = children[hwnd][2:]
+                return True
+
+        with mock.patch.object(win_screen, "_user32", FakeUser32):
+            zones = win_screen._guest_zones_inside_taskbar(99, 1032, 1080, 1920)
+        self.assertEqual(zones, [(1421, 1032, 1630, 1080)])
 
     def test_window_enumeration_is_confined_and_read_only(self) -> None:
         # Only win_screen.py may list other windows (for ledges), and it may only read them:

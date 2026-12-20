@@ -26,6 +26,7 @@ Para Windows 10 ou 11 (64 bits). É um arquivo só, não precisa instalar nada:
 | Jogar com o mouse | Ele voa com o embalo e bate na borda da tela |
 | Sacudir | Ele fica tonto |
 | Mexer o mouse perto do chão | Às vezes ele se abaixa, mira e dá o bote no cursor |
+| Digitar | Ele vem fazer companhia em cima da janela onde você escreve, quieto. Se estiver tapando a linha, sai da frente |
 | Botão direito no gato | Abre o menu |
 | Clicar no ícone perto do relógio | Chama o gato para a frente das janelas, ou manda de volta |
 
@@ -34,11 +35,11 @@ No menu você escolhe:
 - **Modo**: passear pela tela toda ou ficar só no chão da tela. Nos dois, ele pula em cima das janelas abertas; na tela toda, também se pendura no topo
 - **Tamanho**: pequeno, médio, grande ou automático
 - **Fluidez**: 24, 30, 60, 120 ou 144 quadros por segundo (menos quadros gasta menos processador)
-- **Ficar Parado**, **Mostrar falas** e **Iniciar com o Windows**
+- **Ficar Parado**, **Mostrar falas**, **Companhia ao digitar** e **Iniciar com o Windows**
 
 **Para remover:** desligue *Iniciar com o Windows*, escolha *Fechar gatinho* e apague o `GatoMatz.exe`. As preferências ficam em `%APPDATA%\GatoMatz`, que também pode ser apagada.
 
-O GatoMatz não usa a internet e não coleta nenhum dado. Para andar em cima das janelas, ele só olha a posição delas, nunca o título nem o conteúdo.
+O GatoMatz não usa a internet e não coleta nenhum dado. Para andar em cima das janelas, ele só olha a posição delas, nunca o título nem o conteúdo. Para saber onde você está digitando, ele só olha a posição do cursor de texto, nunca as teclas nem o que está escrito.
 
 ## O que tem em cada pasta
 

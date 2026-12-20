@@ -57,6 +57,7 @@ class MenuState:
     auto_size: bool = True
     effective_size_name: str = "large"
     show_bubbles: bool = True
+    follow_typing: bool = True
     startup_enabled: bool = True
     fps: int = DEFAULT_FPS
 
@@ -265,8 +266,8 @@ class DarkContextMenu:
         caption_h = 16 if state.auto_size else 0
         # Top pad (10) + summon (32+5) + stationary (28+4) + divider (5)
         # + mode (16+28+6) + size (16+28+caption_h+6) + fps (16+28+6) + interact (16+26+5)
-        # + divider (5) + toggles (26+3+26+5) + divider (5) + quit (28) + bottom pad (10)
-        return 389 + caption_h
+        # + divider (5) + toggles (26+3+26+3+26+5) + divider (5) + quit (28) + bottom pad (10)
+        return 418 + caption_h
 
     @staticmethod
     def _clamp_position(
@@ -599,7 +600,7 @@ class DarkContextMenu:
         canvas.create_line(x_left, y, x_right, y, fill=DIVIDER_COLOR, width=1)
         y += 5
 
-        # 7. Preferences toggles (Mostrar falas / Iniciar com Windows)
+        # 7. Preferences toggles (Mostrar falas / Companhia ao digitar / Iniciar com Windows)
         self._regions.append(
             _HitRegion(
                 key="show_bubbles",
@@ -612,6 +613,23 @@ class DarkContextMenu:
                 kind="toggle",
                 active=state.show_bubbles,
                 label="Mostrar falas",
+                radius=7,
+            )
+        )
+        y += 26 + 3
+
+        self._regions.append(
+            _HitRegion(
+                key="follow_typing",
+                x1=x_left,
+                y1=y,
+                x2=x_right,
+                y2=y + 26,
+                action="toggle_typing",
+                payload=None,
+                kind="toggle",
+                active=state.follow_typing,
+                label="Companhia ao digitar",
                 radius=7,
             )
         )

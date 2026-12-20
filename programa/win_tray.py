@@ -209,6 +209,7 @@ class TrayState:
     size_name: str = "medium"
     auto_size: bool = True
     show_bubbles: bool = True
+    follow_typing: bool = True
     startup_enabled: bool = True
     fps: int = DEFAULT_FPS
 
@@ -419,6 +420,10 @@ class SystemTrayIcon:
             )
             actions[1009] = ("toggle_bubbles", None)
             _user32.AppendMenuW(menu, bubbles_flags, 1009, "Mostrar falas (balões)")
+
+            actions[1030] = ("toggle_typing", None)
+            typing_flags = MF_STRING | (MF_CHECKED if state.follow_typing else MF_UNCHECKED)
+            _user32.AppendMenuW(menu, typing_flags, 1030, "Companhia ao digitar")
 
             startup_flags = MF_STRING | (
                 MF_CHECKED if state.startup_enabled else MF_UNCHECKED

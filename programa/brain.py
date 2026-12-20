@@ -72,6 +72,7 @@ _BUSY_PHASES = _OFFSCREEN_PHASES | {"desktop_climb", "desktop_hang_top", "pounce
 _LEAP_PHASES = frozenset({"jump_to_desktop", "jump_to_taskbar"})
 
 VALID_MODES: tuple[str, ...] = ("roam_all", "taskbar_only")
+Caret = tuple[int, int, int, int]  # text cursor: x, top, bottom, handle of the window it is in
 Ledge = tuple[int, int, int, int]  # top edge of an open app window: left, right, y, window handle
 HUNT_CHANCE = 0.5  # of going after a restless pointer in reach, whenever the cat picks something to do on the floor
 HUNT_COOLDOWN_SEC = 30.0
@@ -83,6 +84,11 @@ LEAP_FAR = 2.0  # sideways reach, in sprites, of a floor-only cat leaping at a w
 LEAP_CHANCE = 0.2  # of a floor-only cat going for an open window, whenever it picks something to do
 HANG_CHANCE = 0.45  # climbs that go all the way up, to hang from the top of the screen
 HOVER_COOLDOWN_SEC = 1.6
+TYPING_STEPS = 3  # moves of the text cursor in a row that count as typing: a click or a page scroll is just one
+TYPING_STEP_SEC = 2.0  # longest pause between those
+TYPING_RESTS_SEC = 8.0  # stopping to think for this long is still typing
+TYPING_NEAR = 1.5  # close enough to the text cursor, sideways, in sprites: no following every word
+TYPING_CLEAR = 2.0  # room left around it, in sprites, when the cat is on the line being written
 
 TASKBAR_WALK_SPEED = 118.0
 DESKTOP_WALK_SPEED = 132.0
@@ -401,6 +407,8 @@ class CatBrain:
         self._dizzy = False  # shows once the cat is back on its paws
         self._mouse, self._mouse_still = (-1e6, -1e6), PREY_RESTS_SEC  # pointer, and seconds since it moved
         self._hunt_cooldown = 0.0
+        self._caret: Caret | None = None
+        self._caret_still, self._caret_steps = TYPING_RESTS_SEC, 0  # seconds since it moved, and moves in a row
         self._ledges: tuple[Ledge, ...] = ()  # highest first
         self._window: Ledge | None = None  # the one under the paws
         self._leap_window: Ledge | None = None  # the one a leap is heading for
@@ -804,6 +812,70 @@ class CatBrain:
         """Where the pointer is, which a bored cat may hunt."""
         if math.dist(self._mouse, (x, y)) > 3.0:
             self._mouse, self._mouse_still = (x, y), 0.0
+
+    @property
+    def typing(self) -> bool:
+        return self._caret is not None and self._caret_steps >= TYPING_STEPS and self._caret_still < TYPING_RESTS_SEC
+
+    def update_caret(self, caret: Caret | None) -> None:
+        """Where the text cursor is. One that keeps moving is someone typing; a cat resting over it moves at once."""
+        if caret != self._caret:
+            same_window = caret is not None and self._caret is not None and caret[3] == self._caret[3]
+            in_a_row = same_window and (self.typing or self._caret_still < TYPING_STEP_SEC)
+            self._caret_steps = self._caret_steps + 1 if in_a_row else 0
+            self._caret, self._caret_still = caret, 0.0
+        resting = self._override_kind is None and not self._dragging and not self.stationary
+        if resting and self._auto_phase not in _BUSY_PHASES | _LEAP_PHASES | _LINEAR_MOVE_PHASES and self._hides_caret():
+            self._phase_timer = 0.0
+
+    def _hides_caret(self) -> bool:
+        """Whether the cat, drawn above the windows, covers the place where someone is typing."""
+        if not (self.summoned and self.typing):
+            return False
+        x, top, bottom, _ = self._caret
+        beside = abs(x - (self.x + 0.5 * self.sprite_w)) < self.sprite_w
+        return beside and self.y < bottom and top < self.y + self._ground_px()
+
+    def _typing_spot(self) -> tuple[float, Ledge | None]:
+        """Sprite x, and window or floor, to keep someone typing company from without covering what they write."""
+        x, _, bottom, hwnd = self._caret
+        centred = x - 0.5 * self.sprite_w
+
+        def near(bounds: tuple[float, float]) -> float:
+            wanted = max(centred - TYPING_NEAR * self.sprite_w, min(centred + TYPING_NEAR * self.sprite_w, self.x))
+            return max(bounds[0], min(bounds[1], wanted))
+
+        # The top edge of the window being written in never covers its text.
+        tops = [(near(b), s) for s in self._ledges if s[3] == hwnd and (b := self._ledge_x_bounds(s))[0] < b[1]]
+        if tops:
+            return min(tops, key=lambda spot: abs(spot[0] - centred))
+        floor = self._work_x_bounds()
+        if not self.summoned or bottom < self._ledge_y() - 0.5 * self.sprite_h:  # behind the windows, or well below the line
+            return near(floor), None
+        corners = [c for c in floor if abs(c - centred) >= TYPING_CLEAR * self.sprite_w]
+        return min(corners or [max(floor, key=lambda c: abs(c - centred))], key=lambda c: abs(c - self.x)), None
+
+    def _join_typing(self) -> None:
+        """Next step towards ``_typing_spot``, or a quiet rest once there: no bubbles, toys or hunting."""
+        x, window = self._typing_spot()
+        on_floor = self._window is None and self._is_on_ledge()
+        if window is not None and window != self._window:
+            left, right = self._landing_x(window)
+            if left < right:
+                self._start_jump_to_desktop((max(left, min(right, x)), window))
+                return
+            if not on_floor:
+                self._start_jump_to_taskbar()
+                return
+            window = None  # out of reach: walk up to it first
+        if window is None and not on_floor:
+            self._start_jump_to_taskbar()
+        elif abs(x - self.x) > 0.5 * self.sprite_w:
+            walk, speed = ("desktop_walk", DESKTOP_WALK_SPEED) if window else ("taskbar_walk", TASKBAR_WALK_SPEED)
+            self._start_linear_move(walk, "walk", x, self.y, speed)
+        else:
+            rest = self._rng.choice(("idle_sit", "taskbar_rest", "idle_look_around"))
+            self._enter_pose("desktop_sit" if window else "taskbar_rest", rest, self._rng.uniform(3.0, 5.0))
 
     def _prey_dx(self) -> float | None:
         """Sideways distance to the pointer, if a leap from the floor can reach it."""
@@ -1454,7 +1526,8 @@ class CatBrain:
         )
         self._emit_particles(_KNEAD_HEARTS)
 
-    def _start_jump_to_desktop(self) -> None:
+    def _start_jump_to_desktop(self, goal: tuple[float, Ledge] | None = None) -> None:
+        """Leap to ``goal`` (sprite x and window), or else somewhere at random."""
         left, right = self._work_x_bounds()
         top, bottom = self._desktop_y_bounds()
         tx = self._rng.uniform(left + 20.0, max(left + 20.0, right - 20.0))
@@ -1464,6 +1537,9 @@ class CatBrain:
         self._leap_window = self._rng.choice(roomy) if aim else None
         if self._leap_window is not None:
             tx, ty = self._rng.uniform(*self._landing_x(self._leap_window)), self._leap_window[2] - self._ground_px()
+        if goal is not None:
+            tx, self._leap_window = goal
+            ty = self._leap_window[2] - self._ground_px()
         self._move_start_x = self.x
         self._move_start_y = self.y
         self._move_target_x = self._clamp_x(tx)
@@ -1530,6 +1606,9 @@ class CatBrain:
     def _pick_next_desktop_phase(self) -> None:
         if self.stationary:
             self._enter_stationary_pose(initial=True)
+            return
+        if self.typing:
+            self._join_typing()
             return
         if self._desktop_steps_left <= 0 or (self.mode == "taskbar_only" and self._window is None):
             self._start_jump_to_taskbar()
@@ -1616,6 +1695,10 @@ class CatBrain:
             self._edge_side = "left" if self.x < 0.0 else "right"
             self._edge_was_desktop = False
             self._walk_back_inward("edge_react_return", False)
+            return
+
+        if self.typing:
+            self._join_typing()
             return
 
         prey = self._prey_dx() if self._mouse_still < PREY_RESTS_SEC and self._hunt_cooldown <= 0.0 else None
@@ -1722,7 +1805,7 @@ class CatBrain:
         elif self._auto_phase == "edge_hide":
             self._walk_back_inward("edge_hide_return", False)
         elif self._auto_phase == "taskbar_walk":
-            if self._can_leap() and self._rng.random() < 0.45:
+            if not self.typing and self._can_leap() and self._rng.random() < 0.45:
                 self._start_jump_to_desktop()
             else:
                 self._enter_taskbar_sit()
@@ -1897,6 +1980,7 @@ class CatBrain:
         self._hover_cooldown = max(0.0, self._hover_cooldown - dt)
         self._hunt_cooldown = max(0.0, self._hunt_cooldown - dt)
         self._mouse_still += dt
+        self._caret_still += dt
 
         self._update_particles(dt, hold)
         if not self._dragging:

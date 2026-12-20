@@ -1419,6 +1419,28 @@ class TestV5EmojiModeAndMenuToggles(unittest.TestCase):
         finally:
             app.close()
 
+    def test_company_while_typing_can_be_turned_off_and_is_remembered(self) -> None:
+        import tempfile
+        import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for expected in (True, False):  # on by default, then off as saved by the first run
+                app = main.GatoMatzApp(
+                    size_name="small", enable_tray=False, persist_settings=True, settings_path=os.path.join(tmp, "s.json")
+                )
+                try:
+                    self.assertEqual(app.follow_typing, expected)
+                    self.assertEqual(app._get_menu_state().follow_typing, expected)
+                    self.assertEqual(app._get_tray_state().follow_typing, expected)
+                    app._last_taskbar_poll_time = 0.0
+                    with mock.patch.object(main, "get_text_caret", return_value=(500, 10, 30, 7)):
+                        app._tick()
+                    self.assertEqual(app.brain._caret is not None, expected)
+                    if expected:
+                        app._handle_action("toggle_typing")
+                finally:
+                    app.close()
+
     def test_menu_and_tray_state_include_v5_toggles_and_clamping(self) -> None:
         from ui_menu import DarkContextMenu, MenuState
         from win_tray import TrayState
@@ -1475,7 +1497,7 @@ class TestV5EmojiModeAndMenuToggles(unittest.TestCase):
                     self.x = ex
                     self.y = ey
 
-            for expected_action in ("toggle_bubbles", "toggle_startup"):
+            for expected_action in ("toggle_bubbles", "toggle_typing", "toggle_startup"):
                 menu.show(200, 200, 1920, 1080)
                 root.update_idletasks()
                 target = next(r for r in menu._regions if r.action == expected_action)
@@ -1483,7 +1505,7 @@ class TestV5EmojiModeAndMenuToggles(unittest.TestCase):
 
             self.assertEqual(
                 dispatched,
-                [("toggle_bubbles", None), ("toggle_startup", None)],
+                [("toggle_bubbles", None), ("toggle_typing", None), ("toggle_startup", None)],
             )
         finally:
             menu.hide()
@@ -2593,6 +2615,79 @@ class TestFloorOnlyGravityAndCaptureFixes(unittest.TestCase):
 
         merged = _merge_horizontal_zones([(1624, 1032, 1920, 1080), (1468, 1010, 1624, 1080), (850, 1032, 895, 1080), (895, 1032, 983, 1080)])
         self.assertEqual(merged, ((850, 1032, 983, 1080), (1468, 1010, 1624, 1080), (1624, 1032, 1920, 1080)))
+
+    def _type(self, cat, seconds, x, bottom, ledges=(), step=12.0, hwnd=7):
+        """Run the cat while someone types at ``x``; returns how many ticks it covered the text cursor."""
+        hidden = 0
+        for i in range(int(seconds * 60)):
+            if i % 6 == 0:  # main.py polls at 10 Hz, the text cursor is read at 2 Hz
+                cat.update_window_ledges(ledges)
+                cat.update_caret((int(x + (i // 30) * step) % 1900, bottom - 20, bottom, hwnd))
+            cat.tick(1 / 60)
+            hidden += cat._hides_caret()
+        return hidden
+
+    def test_only_a_moving_text_cursor_counts_as_typing(self) -> None:
+        from brain import CatBrain, TYPING_RESTS_SEC
+
+        cat = CatBrain(self._make_metrics(), 196, 196)
+        for caret in ((100, 10, 30, 7), (300, 10, 30, 7), (300, 10, 30, 8), (500, 10, 30, 8), None):
+            cat.update_caret(caret)  # clicks here and there, in two windows
+            self.assertFalse(cat.typing)
+        self._type(cat, 3.0, 400, 300)
+        self.assertTrue(cat.typing)
+        for _ in range(int(TYPING_RESTS_SEC * 60) + 60):
+            cat.tick(1 / 60)
+        self.assertFalse(cat.typing)  # back to its own things
+
+    def test_cat_sits_on_the_window_being_written_in(self) -> None:
+        from brain import CatBrain
+
+        mine, other = (700, 1500, 500, 7), (100, 600, 400, 9)
+        for mode in ("roam_all", "taskbar_only"):
+            for seed in range(8):
+                cat = CatBrain(self._make_metrics(), 196, 196)
+                cat._rng.seed(seed)
+                cat.set_mode(mode)
+                cat.set_summoned(seed % 2 == 0)
+                self._type(cat, 45.0, 1000, 800, (other, mine), step=1.0)
+                self.assertEqual(cat._window, mine, f"{mode} seed {seed}: {cat._auto_phase}")
+                self.assertLessEqual(abs(cat.x + 98 - 1090), 2.0 * 196)
+                self.assertIsNone(cat.bubble_text)
+
+    def test_cat_never_stays_over_the_line_being_written(self) -> None:
+        from brain import CatBrain
+
+        for mode in ("roam_all", "taskbar_only"):
+            for seed in range(8):
+                for x in (358, 960, 1700):  # a chat box at the bottom of a maximised window, which has no ledge
+                    cat = CatBrain(self._make_metrics(), 196, 196)
+                    cat._rng.seed(seed)
+                    cat.set_mode(mode)
+                    cat.set_summoned(True)
+                    cat.x = float(x - 98)
+                    self._type(cat, 25.0, x, 1000, step=2.0)
+                    self.assertEqual(self._type(cat, 20.0, x + 100, 1000, step=2.0), 0, f"{mode} seed {seed} x {x}")
+
+    def test_cat_waits_under_a_line_high_on_the_screen(self) -> None:
+        from brain import CatBrain
+
+        cat = CatBrain(self._make_metrics(), 196, 196)
+        cat.set_summoned(True)
+        cat.x = 0.0
+        self.assertEqual(self._type(cat, 40.0, 1200, 400, step=1.0), 0)
+        self.assertTrue(cat._is_on_ledge())
+        self.assertLessEqual(abs(cat.x + 98 - 1280), 2.0 * 196)
+
+    def test_stationary_cat_ignores_typing(self) -> None:
+        from brain import CatBrain
+
+        cat = CatBrain(self._make_metrics(), 196, 196)
+        cat.set_summoned(True)
+        cat.set_stationary(True)
+        at = (cat.x, cat.y)
+        self._type(cat, 10.0, cat.x + 98, 1000, step=1.0)
+        self.assertEqual((cat.x, cat.y), at)
 
 
 if __name__ == "__main__":

@@ -75,6 +75,9 @@ _user32.IsZoomed.restype = wintypes.BOOL
 _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 _user32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
 _user32.EnumWindows.restype = wintypes.BOOL
+_user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+_user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+_oleacc = ctypes.OleDLL("oleacc")
 _OWN_PID = ctypes.windll.kernel32.GetCurrentProcessId()
 
 GW_OWNER = 4
@@ -264,6 +267,7 @@ def _guest_zones_inside_taskbar(
 _UIA_REFRESH_SEC = 0.5
 _uia_lock = threading.Lock()
 _uia_spans: tuple[tuple[int, int], ...] = ()
+_caret: tuple[int, int, int, int] | None = None
 _uia_stamp = 0.0
 _uia_thread: threading.Thread | None = None
 
@@ -327,12 +331,52 @@ def _scan_taskbar_buttons(automation: ctypes.c_void_p) -> tuple[tuple[int, int],
     return tuple(spans)
 
 
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        *((name, wintypes.HWND) for name in ("active", "focus", "capture", "menu", "move", "caret")),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+
+def _scan_caret(iid_accessible: _GUID) -> tuple[int, int, int, int] | None:
+    """Text cursor of the program in use as ``(x, top, bottom, window)`` in app pixels, or None.
+
+    Asks only where it is, never for the text, the field or the keys pressed.
+    """
+    hwnd, pid = _user32.GetForegroundWindow(), wintypes.DWORD()
+    thread = _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) if hwnd else 0
+    info = _GUITHREADINFO(cbSize=ctypes.sizeof(_GUITHREADINFO))
+    if not thread or pid.value == _OWN_PID or not _user32.GetGUIThreadInfo(thread, ctypes.byref(info)):
+        return None
+    scale, caret = _display_scale(), ctypes.c_void_p()
+    x, y, w, h = (ctypes.c_long() for _ in range(4))
+    itself = (ctypes.c_longlong * 3)(3)  # VARIANT: VT_I4, CHILDID_SELF
+    ours = _user32.SetThreadDpiAwarenessContext(-4)  # per monitor: every program answers in real pixels
+    try:
+        owner = wintypes.HWND(info.caret or info.focus or hwnd)
+        _oleacc.AccessibleObjectFromWindow(
+            owner, ctypes.c_ulong(0xFFFFFFF8), ctypes.byref(iid_accessible), ctypes.byref(caret)  # OBJID_CARET
+        )
+        _com_call(caret, 22, *map(ctypes.byref, (x, y, w, h, itself)))  # IAccessible::accLocation
+    except OSError:
+        return None  # this program does not tell
+    finally:
+        _com_release(caret)
+        _user32.SetThreadDpiAwarenessContext(ours)
+    if h.value <= 0:
+        return None
+    return round(x.value * scale), round(y.value * scale), round((y.value + h.value) * scale), int(hwnd)
+
+
 def _uia_worker() -> None:
-    global _uia_spans, _uia_stamp
+    global _uia_spans, _caret, _uia_stamp
     ole32 = ctypes.OleDLL("ole32")
     try:
         ole32.CoInitializeEx(None, 0)
-        clsid, iid, automation = _GUID(), _GUID(), ctypes.c_void_p()
+        clsid, iid, iid_accessible, automation = _GUID(), _GUID(), _GUID(), ctypes.c_void_p()
+        ole32.CLSIDFromString(ctypes.c_wchar_p("{618736e0-3c3d-11cf-810c-00aa00389b71}"), ctypes.byref(iid_accessible))
         ole32.CLSIDFromString(ctypes.c_wchar_p("{ff48dba4-60ef-4201-aa87-54103eef594e}"), ctypes.byref(clsid))
         ole32.CLSIDFromString(ctypes.c_wchar_p("{30cbe57d-d9d0-452a-ab13-7ac5ac4825ee}"), ctypes.byref(iid))
         ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(automation))
@@ -343,8 +387,12 @@ def _uia_worker() -> None:
             spans = _scan_taskbar_buttons(automation)
         except (OSError, ZeroDivisionError):
             spans = ()  # explorer restarting, no screen etc.; retry next round
+        try:
+            caret = _scan_caret(iid_accessible)
+        except (OSError, ZeroDivisionError):
+            caret = None
         with _uia_lock:
-            _uia_spans, _uia_stamp = spans, time.monotonic()
+            _uia_spans, _caret, _uia_stamp = spans, caret, time.monotonic()
         time.sleep(_UIA_REFRESH_SEC)
 
 
@@ -357,6 +405,12 @@ def _live_button_spans() -> tuple[tuple[int, int], ...]:
     with _uia_lock:
         fresh = time.monotonic() - _uia_stamp < 3.0
         return _uia_spans if fresh else ()
+
+
+def get_text_caret() -> tuple[int, int, int, int] | None:
+    """Latest ``(x, top, bottom, window)`` of the text cursor, read by the thread the taskbar poll starts."""
+    with _uia_lock:
+        return _caret if time.monotonic() - _uia_stamp < 3.0 else None
 
 
 def get_live_taskbar_icon_zones(

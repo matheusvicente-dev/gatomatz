@@ -33,7 +33,7 @@ from sprites import (
 )
 from transitions import Transitions
 from ui_menu import DarkContextMenu, MenuState
-from win_screen import get_live_taskbar_icon_zones, get_screen_metrics, get_window_ledges, is_desktop_foreground
+from win_screen import get_live_taskbar_icon_zones, get_screen_metrics, get_text_caret, get_window_ledges, is_desktop_foreground
 from win_tray import SystemTrayIcon, TrayState, claim_single_instance
 from win_window import WindowController
 
@@ -206,6 +206,8 @@ class GatoMatzApp:
         else:
             self.show_bubbles = True
 
+        self.follow_typing = bool(saved.get("follow_typing", True))
+
         wanted_fps = fps if fps is not None else saved.get("fps")
         self.fps = wanted_fps if wanted_fps in FPS_OPTIONS else DEFAULT_FPS
 
@@ -345,6 +347,7 @@ class GatoMatzApp:
         save_settings(
             {
                 "show_bubbles": self.show_bubbles,
+                "follow_typing": self.follow_typing,
                 "fps": self.fps,
                 "auto_size": self.auto_size,
                 "size_name": self.size_name,
@@ -364,6 +367,7 @@ class GatoMatzApp:
             size_name=self.size_name,
             auto_size=self.auto_size,
             show_bubbles=self.show_bubbles,
+            follow_typing=self.follow_typing,
             fps=self.fps,
             startup_enabled=self.startup_enabled,
         )
@@ -379,6 +383,7 @@ class GatoMatzApp:
             auto_size=self.auto_size,
             effective_size_name=self.size_name,
             show_bubbles=self.show_bubbles,
+            follow_typing=self.follow_typing,
             fps=self.fps,
             startup_enabled=self.startup_enabled,
         )
@@ -395,6 +400,9 @@ class GatoMatzApp:
         elif action == "toggle_bubbles":
             target = (not self.show_bubbles) if payload is None else bool(payload)
             self.set_show_bubbles(target)
+        elif action == "toggle_typing":
+            self.follow_typing = not self.follow_typing
+            self._save_current_settings()
         elif action == "toggle_startup":
             target = (not self.startup_enabled) if payload is None else bool(payload)
             self.set_startup_enabled(target)
@@ -865,6 +873,7 @@ class GatoMatzApp:
                 # Unless summoned the cat is drawn behind the windows: only edges with the desktop above them show it.
                 band = int(self.sprite_h * STANDING_HEIGHT)
                 self.brain.update_window_ledges(get_window_ledges(self.metrics, band, behind=not self.summoned))
+            self.brain.update_caret(get_text_caret() if self.follow_typing else None)
 
         z_sync_due = now - self._last_z_sync_time >= Z_SYNC_INTERVAL_SEC
         if z_sync_due:

@@ -1,0 +1,14 @@
+{
+  "potinho_cheio": {
+    "largura": 0.1264,
+    "chao": 0.0
+  },
+  "potinho_vazio": {
+    "largura": 0.1264,
+    "chao": 0.0
+  },
+  "bolinha": {
+    "largura": 0.046,
+    "chao": 0.0
+  }
+}

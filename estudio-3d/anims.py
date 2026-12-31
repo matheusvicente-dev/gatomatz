@@ -1534,6 +1534,26 @@ def a_box_sit_out(t):
 
 
 # ---------------------------------------------------------------------------
+# Eating from the bowl; the app also uses it to pick the ball up from the floor
+# ---------------------------------------------------------------------------
+
+def a_eat(t):
+    """Chest lowered between bent elbows, muzzle down at the bowl, three small bites per loop; the paws never move."""
+    p = stand()
+    bite = 0.5 - 0.5 * math.cos(6.0 * math.pi * t)
+    p["hips"] = (-0.090, 0.229 + 0.0015 * osc(t), 7.0)
+    p["spine"] = [(2.0, 0.0), (4.0, 0.0), (2.0, 0.0)]
+    p["neck"] = (64.0 + 1.0 * osc(t, 0.1), 0.0, 0.0)
+    p["head"] = (-24.0 + 3.0 * bite, 1.5 * osc(t), 1.5 * osc(t, 0.25))
+    p["mouth"] = 0.15 + 0.45 * bite
+    p["ears"] = 0.08 + 0.06 * osc(t, 0.3)
+    for leg in ("fL", "fR"):
+        p["joints"][leg] = (-0.010, 0.0, 0.030)
+    p["tail"] = tail_wave(p["tail"], t, 5.0, 1.5)
+    return p
+
+
+# ---------------------------------------------------------------------------
 # Registry
 # ---------------------------------------------------------------------------
 
@@ -1581,6 +1601,7 @@ ANIMS: dict[str, tuple[int, callable]] = {
     "dizzy": (N_DIZZY, a_dizzy),
     "hang_top": (N_HANG_TOP, a_hang_top),
     "box_sit": (N_BOX_SIT, a_box_sit),
+    "eat": (144, a_eat),
 }
 
 
@@ -1612,6 +1633,7 @@ LEADS: dict[str, tuple[callable, int, bool]] = {
     "hunt_wiggle": (stand, 28, False),
     "edge_hide": (stand, 32, False),
     "dizzy": (stand, 28, False),
+    "eat": (stand, 40, True),
 }
 MOVING_LEADS = {"walk": 32, "trot_run": 28}  # blended in while already walking
 

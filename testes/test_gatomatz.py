@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import math
 import os
 import re
 import sys
@@ -2788,6 +2789,30 @@ class TestFloorOnlyGravityAndCaptureFixes(unittest.TestCase):
         self.assertLess(abs(cat.x + 98 - 1500), 196 * 1.5)
         cat.set_laser(False)
         self._play_until_sitting(cat, body)
+
+    def test_laser_makes_the_cat_run_at_any_height_and_turn_back_after_it(self) -> None:
+        for y in (1000, 450):  # within a leap, and too high for one
+            cat, body = self._floor_cat(x=800.0)
+            cat.update_cursor(1300, y)
+            cat.set_laser(True)
+            seen = {s.anim for s in self._run_until(cat, body, lambda: cat.x > 950.0)}
+            self.assertIn("trot_run", seen)
+            self.assertNotIn("jump", seen, "it leapt at the dot from afar")
+            last = None
+            for n in range(144 * 30):
+                cat.update_cursor(int(960 + 700 * math.sin(n * 0.8 / 144)), y)
+                st = body.tick(1 / 144)
+                frame = (st.anim, st.frame_idx, st.facing)
+                if last is not None and not st.dissolve:
+                    self.assertTrue(self._continuous(last, frame), f"{last} -> {frame} (tick {n})")
+                last = frame
+        cat, body = self._floor_cat(x=200.0)
+        cat.set_laser(True)
+        cat.update_cursor(1700, 1000)
+        self._run_until(cat, body, lambda: cat.x > 700.0)
+        cat.update_cursor(100, 1000)
+        self._run_until(cat, body, lambda: cat.facing == "left")
+        self.assertLess(cat.x, 900.0, "it ran on to where the dot no longer was")
 
     def test_cat_sleeps_more_at_night(self) -> None:
         asleep = []

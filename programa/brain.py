@@ -64,6 +64,7 @@ _LINEAR_MOVE_PHASES: frozenset[str] = frozenset(
         "edge_hide_return",
         "prop_approach",
         "ball_return",
+        "laser_run",
     )
 )
 
@@ -1077,19 +1078,20 @@ class CatBrain:
             self.prop.left = stays
 
     def _chase_laser(self) -> None:
-        """Hunt the red dot wherever it goes; while it rests, or is out of reach overhead, stare at it."""
+        """Hunt the red dot wherever it goes; while it rests, sit and stare at it."""
         dx = self._mouse[0] - (self.x + 0.5 * self.sprite_w)
         if self._window is not None or not self._is_on_ledge():
             self._start_jump_to_taskbar()
             return
         self._settle_on_floor()
-        moving = self._mouse_still < PREY_RESTS_SEC
-        if abs(dx) > HUNT_FAR * self.sprite_w:
-            x = self._clamp_x(self._mouse[0] - math.copysign(1.2 * self.sprite_w, dx) - 0.5 * self.sprite_w)
-            self._start_linear_move("taskbar_walk", "trot_run", x, self.y, TROT_RUN_SPEED * 1.5)
-        elif moving and self._prey_dx() is not None:
+        high = self.y + self._ground_px() - self._mouse[1] > HUNT_HIGH * self.sprite_h
+        short = 0.0 if high else 0.75  # it stops right under a dot it cannot reach, and a leap away from one it can
+        if abs(dx) > (short + 0.5) * self.sprite_w:
+            x = self._clamp_x(self._mouse[0] - math.copysign(short * self.sprite_w, dx) - 0.5 * self.sprite_w)
+            self._start_linear_move("laser_run", "trot_run", x, self.y, TROT_RUN_SPEED * 1.5)
+        elif self._mouse_still < PREY_RESTS_SEC:  # it leaps from there, or runs on if the dot got away
             self._face_for_dx(dx)
-            self._enter_pose("taskbar_hunt", "hunt_wiggle", ANIM_FRAME_COUNTS["hunt_wiggle"] / MASTER_FPS)
+            self._enter_pose("taskbar_hunt", "hunt_wiggle", 0.4)
         else:
             self._face_toward(self._mouse[0])
             self._enter_taskbar_sit(0.4)
@@ -1105,7 +1107,10 @@ class CatBrain:
         """Leap out of the stalking crouch to come down with the paws on the pointer; give up if it got away."""
         dx = self._prey_dx()
         if dx is None or (dx > 0.0) != (self.facing == "right"):
-            self._enter_taskbar_sit()
+            if self.laser:
+                self._chase_laser()
+            else:
+                self._enter_taskbar_sit()
             return
         self._move_start_x, self._move_start_y = self.x, self.y
         self._move_target_x = self._clamp_x(self._mouse[0] - self.sprite_w * (0.72 if dx > 0.0 else 0.28))
@@ -2073,6 +2078,8 @@ class CatBrain:
             self._enter_edge_hide_pose()
         elif self._auto_phase == "edge_hide":
             self._walk_back_inward("edge_hide_return", False)
+        elif self._auto_phase == "laser_run":
+            self._pick_taskbar_idle_or_action()
         elif self._auto_phase == "taskbar_walk":
             if not (self.typing or self._errand or self.laser) and self._can_leap() and self._rng.random() < 0.45:
                 self._start_jump_to_desktop()
@@ -2158,6 +2165,10 @@ class CatBrain:
                 self._enter_taskbar_sit()
 
     def _step_autonomous(self, dt: float) -> None:
+        if self._auto_phase == "laser_run":
+            ahead = self._mouse[0] - (self.x + 0.5 * self.sprite_w)
+            if (ahead > 0.0) != (self.facing == "right"):  # the dot went past: do not run on to where it was
+                self._phase_timer = 0.0
         if self._phase_timer <= 0.0:
             self._advance_autonomous_phase()
             if self._auto_phase == "pounce":

@@ -2736,6 +2736,8 @@ class TestFloorOnlyGravityAndCaptureFixes(unittest.TestCase):
             home = cat.prop.home_x
             seen = self._run_until(cat, body, lambda: cat.prop.carried)
             self.assertIn("hunt_wiggle", {s.anim for s in seen}, "it did not wait for the ball to stop")
+            watching = [s.facing for s in seen if s.anim == "hunt_wiggle"][-1]
+            self.assertEqual(watching, next(s.facing for s in reversed(seen) if s.anim == "trot_run"), "it looked away from the ball")
             self.assertGreater(cat.prop.bounces, 1)
             self._run_until(cat, body, lambda: not cat._errand)
             self.assertLessEqual(abs(cat.x - home), 0.35 * cat.sprite_w)  # a whole number of strides

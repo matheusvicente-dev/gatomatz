@@ -1044,7 +1044,8 @@ class CatBrain:
             return
         self._settle_on_floor()
         if prop.vx or prop.y < self._prop_floor(prop.x) - 1.0:  # still bouncing: crouch and wait
-            self._face_for_dx(prop.x - self.x - 0.5 * self.sprite_w)
+            ahead = prop.x + 0.6 * prop.vx  # it may be flying past the cat
+            self._face_for_dx(ahead - self.x - 0.5 * self.sprite_w)
             self._enter_pose("ball_watch", "hunt_wiggle", ANIM_FRAME_COUNTS["hunt_wiggle"] / MASTER_FPS)
             return
         at = self._bowl_x if prop.kind == "bowl" else self._mouth_x

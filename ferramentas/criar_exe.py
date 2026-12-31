@@ -21,6 +21,7 @@ with tempfile.TemporaryDirectory() as tmp:
             "--windowed",
             f"--icon={ROOT / 'imagens' / 'icone' / 'gato.ico'}",
             f"--add-data={ROOT / 'imagens'}:imagens",
+            f"--add-data={ROOT / 'sons'}:sons",
             *(f"--exclude-module={m}" for m in ("PIL._avif", "_ssl", "_hashlib")),  # big and never used
             "--copy-metadata=pillow",  # its licence, and Python's, must travel with the .exe
             f"--add-data={Path(sys.base_prefix, 'LICENSE.txt')}:licencas/python",

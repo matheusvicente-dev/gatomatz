@@ -15,6 +15,8 @@ from sprites import (
     HANG_CENTRE_OF_MASS,
     HANG_TOP_GRIP_Y,
     MASTER_FPS,
+    MOUTH,
+    PROP_WIDTH,
     TRANSITION_FRAME_COUNTS,
     VISIBLE_X,
 )
@@ -60,6 +62,8 @@ _LINEAR_MOVE_PHASES: frozenset[str] = frozenset(
         "scratch_edge_return",
         "edge_hide_approach",
         "edge_hide_return",
+        "prop_approach",
+        "ball_return",
     )
 )
 
@@ -67,8 +71,8 @@ _HORIZONTAL_LOCOMOTION_PHASES: frozenset[str] = _LINEAR_MOVE_PHASES | frozenset(
     ("jump_to_desktop", "jump_to_taskbar", "pounce")
 )
 _OFFSCREEN_PHASES = frozenset({"edge_hide_approach", "edge_hide", "edge_hide_return"})
-# Off the floor or behind the screen edge, where a reaction pose would not fit.
-_BUSY_PHASES = _OFFSCREEN_PHASES | {"desktop_climb", "desktop_hang_top", "pounce"}
+# Off the floor, behind the screen edge or with the nose in the bowl, where a reaction pose would not fit.
+_BUSY_PHASES = _OFFSCREEN_PHASES | {"desktop_climb", "desktop_hang_top", "pounce", "eat_food", "ball_pick", "ball_drop"}
 _LEAP_PHASES = frozenset({"jump_to_desktop", "jump_to_taskbar"})
 
 VALID_MODES: tuple[str, ...] = ("roam_all", "taskbar_only")
@@ -89,6 +93,16 @@ TYPING_STEP_SEC = 2.0  # longest pause between those
 TYPING_RESTS_SEC = 8.0  # stopping to think for this long is still typing
 TYPING_NEAR = 1.5  # close enough to the text cursor, sideways, in sprites: no following every word
 TYPING_CLEAR = 2.0  # room left around it, in sprites, when the cat is on the line being written
+
+EAT_SEC = 7.0  # a full bowl
+BOWL_STAYS_SEC, BALL_STAYS_SEC = 5.0, 30.0  # on the floor once the cat is done with them
+PROP_FADE_SEC = 0.5
+BOWL_AHEAD = 0.018  # of the mouth, in sprites
+BALL_GRAB_LIFT, BALL_GRAB_SEC = 0.03, 0.2  # from the floor up to the mouth, in sprites
+BALL_BOUNCE, BALL_WALL_BOUNCE = 0.55, 0.6  # speed kept
+BALL_ROLL_SEC = 0.7  # rolling speed fades this fast
+NIGHT_NAP_CHANCE, NIGHT_NAP_SEC = 0.5, (25.0, 60.0)
+NEWS_SEC = 5.0
 
 TASKBAR_WALK_SPEED = 118.0
 DESKTOP_WALK_SPEED = 132.0
@@ -173,6 +187,11 @@ _INTERACTION_SPECS: dict[
         ),
     ),
 }
+_PARTY = (
+    ("star", 0.32, 0.50, -7.5, -11.0, 2.0, None),
+    ("heart", 0.60, 0.42, 0.0, -12.0, 2.2, None),
+    ("star", 0.92, 0.46, 7.5, -11.0, 2.0, None),
+)
 _KNEAD_HEARTS = (
     ("heart", 0.34, 0.54, -4.5, -9.0, 1.25, None),
     ("heart", 0.86, 0.50, 4.5, -9.5, 1.30, None),
@@ -273,6 +292,23 @@ class Particle:
     life: float
     max_life: float
     text: str | None = None
+
+
+@dataclass
+class Prop:
+    """Bowl or ball on the screen; only one at a time. ``x`` is its centre and ``y`` its lowest point."""
+
+    kind: str  # "bowl" or "ball"
+    x: float
+    y: float
+    vx: float = 0.0
+    vy: float = 0.0
+    angle: float = 0.0  # of the ball, degrees clockwise
+    full: float = 1.0  # food left
+    carried: bool = False  # in the cat's mouth: main.py places it by the frame on screen
+    home_x: float = 0.0  # where the ball is brought back to
+    left: float | None = None  # seconds until it is gone, once the cat is done with it
+    bounces: int = 0
 
 
 @dataclass
@@ -447,7 +483,15 @@ class CatBrain:
         self._gait_total = 0  # frames of the current walk or trot, from standing to standing
         self.gait = (0.0, 0)  # (frames walked, total)
 
+        self.prop: Prop | None = None
+        self._errand = False  # there is a bowl to empty or a ball to fetch
+        self.laser = False  # the pointer is a red dot worth chasing
+        self.night = False
+        self._news: list[tuple[str, str]] = []  # (kind, text) to tell the user as soon as the cat can
+        self.telling: str | None = None  # what main.py must bring the cat to the front for
+
         # Screen-geometry context
+        self._prop_side = "right"  # the cat faces this way at the bowl or ball
         self._edge_side = "left"
         self._edge_return_y = self.y
         self._edge_was_desktop = False
@@ -877,6 +921,178 @@ class CatBrain:
             rest = self._rng.choice(("idle_sit", "taskbar_rest", "idle_look_around"))
             self._enter_pose("desktop_sit" if window else "taskbar_rest", rest, self._rng.uniform(3.0, 5.0))
 
+    def _hurry(self) -> None:
+        """Something came up: a resting cat gets to it at once and a strolling one stops; a leap or climb ends first."""
+        if self._dragging or self._override_kind is not None or self._auto_phase in _BUSY_PHASES | _LEAP_PHASES:
+            return
+        if self._auto_phase in _LINEAR_MOVE_PHASES:
+            if self._is_on_ledge():
+                self._enter_taskbar_sit(0.0)
+            else:
+                self._enter_pose("desktop_sit", "idle_sit", 0.0)
+        self._phase_timer = 0.0
+
+    def set_laser(self, on: bool) -> None:
+        self.laser = bool(on)
+        if self.laser:
+            self._hurry()
+
+    def tell(self, kind: str, text: str) -> None:
+        """Say ``text`` to the user as soon as the cat is free: "dia" (yawning), "festa" or "pausa"."""
+        self._news.append((kind, text))
+        if self.anim == "sleep":
+            self._hurry()
+
+    def _tell_news(self) -> None:
+        kind, text = self._news.pop(0)
+        phase = "stationary_idle" if self.stationary else "taskbar_sit" if self._is_on_ledge() else "desktop_sit"
+        if kind == "dia":
+            self._enter_pose(phase, "wake_yawn", ANIM_FRAME_COUNTS["wake_yawn"] / MASTER_FPS)
+        else:
+            self._enter_pose(phase, "click_meow", NEWS_SEC)
+            self._emit_particles(_PARTY if kind == "festa" else _INTERACTION_SPECS["click_meow"][2])
+        self._set_bubble(text, self._phase_duration)
+        self.telling = text
+
+    def _mouth_x(self, side: str) -> float:
+        """Mouth of a cat eating, in px from the left of the sprite."""
+        x = MOUTH["eat"][0][0]
+        return self.sprite_w * (x if side == "right" else 1.0 - x)
+
+    def _bowl_x(self, side: str) -> float:
+        ahead = BOWL_AHEAD * self.sprite_w
+        return self._mouth_x(side) + (ahead if side == "right" else -ahead)
+
+    def _prop_floor(self, x: float) -> float:
+        """Floor line at ``x``, on top of the taskbar icons if they are there."""
+        return self._floor_y_for_x(x - 0.5 * self.sprite_w) + self._ground_px()
+
+    def offer_food(self) -> None:
+        """Put a full bowl a few steps from the cat, on the side with more room."""
+        side = 1.0 if self.x < 0.5 * self._max_x() else -1.0
+        x = self._clamp_x(self.x + side * 0.9 * self.sprite_w) + self._bowl_x("right" if side > 0.0 else "left")
+        self.prop = Prop("bowl", x, self._prop_floor(x))
+        self._errand = True
+        self._hurry()
+
+    def throw_ball(self, x: float, y: float) -> None:
+        """Toss the ball from (x, y) to the side with more room, for the cat to fetch."""
+        if self.prop is not None and self.prop.carried:
+            return
+        side = 1.0 if x < 0.5 * self.metrics.screen_w else -1.0
+        speed = side * self._rng.uniform(0.35, 0.6) * self.metrics.screen_w
+        y = min(float(y), self._prop_floor(x) - 1.0)
+        self.prop = Prop("ball", float(x), y, vx=speed, vy=-450.0, home_x=self._clamp_x(x - 0.5 * self.sprite_w))
+        self._errand = True
+        self._hurry()
+
+    def drop_ball(self) -> None:
+        """Startled or picked up with the ball in the mouth: it falls, and the cat goes for it again."""
+        if self.prop is not None:
+            self.prop.carried, self.prop.vx, self.prop.vy = False, 0.0, 0.0
+
+    def _step_prop(self, dt: float, hold: bool) -> None:
+        prop = self.prop
+        if prop is None:
+            return
+        if prop.left is not None:
+            prop.left -= dt
+            if prop.left <= 0.0:
+                self.prop = None
+                return
+        if prop.carried:
+            return
+        floor = self._prop_floor(prop.x)
+        if prop.kind == "bowl":
+            prop.y = floor
+            if self._auto_phase == "eat_food" and self._override_kind is None and not (hold or self._dragging):
+                prop.full = max(0.0, prop.full - dt / EAT_SEC)
+                prop.x = self.x + self._bowl_x(self.facing)  # the cat may change size while eating
+            return
+        if self._auto_phase == "ball_pick" and prop.vx == 0.0 and self._phase_timer < BALL_GRAB_SEC and not self._dragging:
+            prop.y = floor - BALL_GRAB_LIFT * self.sprite_h * (1.0 - max(0.0, self._phase_timer) / BALL_GRAB_SEC)
+            return
+        radius = 0.5 * PROP_WIDTH["bolinha"] * self.sprite_w
+        prop.x += prop.vx * dt
+        prop.angle = (prop.angle + math.degrees(prop.vx * dt / radius)) % 360.0
+        wall = max(radius, 0.1 * self.sprite_w)  # from any closer the cat's nose would leave the screen
+        inside = max(wall, min(self.metrics.screen_w - wall, prop.x))
+        if inside != prop.x:
+            prop.x, prop.vx = inside, -BALL_WALL_BOUNCE * prop.vx
+        prop.vy += JUMP_GRAVITY * dt
+        prop.y += prop.vy * dt
+        if prop.y >= floor:
+            prop.y = floor
+            if prop.vy > 200.0:
+                prop.bounces += 1
+                prop.vx, prop.vy = 0.85 * prop.vx, -BALL_BOUNCE * prop.vy
+            else:
+                prop.vy = 0.0
+                prop.vx *= math.exp(-dt / BALL_ROLL_SEC)
+                if abs(prop.vx) < 20.0:
+                    prop.vx = 0.0
+
+    def _run_errand(self) -> None:
+        """Next step towards the bowl or the ball."""
+        prop = self.prop
+        if prop is None:
+            self._errand = False
+            self._enter_taskbar_sit()
+            return
+        if self._window is not None or not self._is_on_ledge():
+            self._start_jump_to_taskbar()
+            return
+        self._settle_on_floor()
+        if prop.vx or prop.y < self._prop_floor(prop.x) - 1.0:  # still bouncing: crouch and wait
+            self._face_for_dx(prop.x - self.x - 0.5 * self.sprite_w)
+            self._enter_pose("ball_watch", "hunt_wiggle", ANIM_FRAME_COUNTS["hunt_wiggle"] / MASTER_FPS)
+            return
+        at = self._bowl_x if prop.kind == "bowl" else self._mouth_x
+        spots = [(prop.x - at(side), side) for side in ("right", "left")]
+        fits = [spot for spot in spots if self._clamp_wall_x(spot[0]) == spot[0]]
+        x, self._prop_side = min(fits or spots, key=lambda spot: abs(spot[0] - self.x))
+        if abs(x - self.x) <= 2.0:
+            self._reach_prop()
+        elif prop.kind == "ball":
+            self._start_linear_move("prop_approach", "trot_run", x, self.y, TROT_RUN_SPEED * 1.5)
+        else:
+            self._start_linear_move("prop_approach", "walk", x, self.y, TASKBAR_WALK_SPEED)
+
+    def _reach_prop(self) -> None:
+        prop = self.prop
+        mouth = self.x + self._mouth_x(self._prop_side)
+        if prop is None or prop.vx or abs(prop.x - mouth) > 0.05 * self.sprite_w:  # thrown again on the way
+            self._run_errand()
+            return
+        self.facing = self._prop_side
+        if prop.kind == "bowl":
+            self._enter_pose("eat_food", "eat", prop.full * EAT_SEC, bubble="Nhami!")
+        else:
+            self._enter_pose("ball_pick", "eat", ANIM_FRAME_COUNTS["eat"] / MASTER_FPS)
+
+    def _finish_errand(self, stays: float) -> None:
+        self._errand = False
+        if self.prop is not None:
+            self.prop.left = stays
+
+    def _chase_laser(self) -> None:
+        """Hunt the red dot wherever it goes; while it rests, or is out of reach overhead, stare at it."""
+        dx = self._mouse[0] - (self.x + 0.5 * self.sprite_w)
+        if self._window is not None or not self._is_on_ledge():
+            self._start_jump_to_taskbar()
+            return
+        self._settle_on_floor()
+        moving = self._mouse_still < PREY_RESTS_SEC
+        if abs(dx) > HUNT_FAR * self.sprite_w:
+            x = self._clamp_x(self._mouse[0] - math.copysign(1.2 * self.sprite_w, dx) - 0.5 * self.sprite_w)
+            self._start_linear_move("taskbar_walk", "trot_run", x, self.y, TROT_RUN_SPEED * 1.5)
+        elif moving and self._prey_dx() is not None:
+            self._face_for_dx(dx)
+            self._enter_pose("taskbar_hunt", "hunt_wiggle", ANIM_FRAME_COUNTS["hunt_wiggle"] / MASTER_FPS)
+        else:
+            self._face_toward(self._mouse[0])
+            self._enter_taskbar_sit(0.4)
+
     def _prey_dx(self) -> float | None:
         """Sideways distance to the pointer, if a leap from the floor can reach it."""
         dx = self._mouse[0] - (self.x + 0.5 * self.sprite_w)
@@ -917,6 +1133,8 @@ class CatBrain:
         if (
             self._dragging
             or self._hover_cooldown > 0.0
+            or self._errand  # food and toys come first
+            or self.laser
             or self._override_kind in ("click", "fall", "taskbar_hop")
             or self._busy  # hanging on the screen edge, where a reaction pose would be cut
         ):
@@ -1247,7 +1465,12 @@ class CatBrain:
 
     def _enter_stationary_pose(self, initial: bool = False) -> None:
         anim = "idle_sit" if initial and self.anim not in SEATED_ANIMATIONS else self._stationary_bag.next()
+        if self._news:
+            self._tell_news()
+            return
         duration = self._rng.uniform(1.8, 3.0)
+        if self.night and not initial and self._rng.random() < NIGHT_NAP_CHANCE:
+            anim, duration = "sleep", self._rng.uniform(*NIGHT_NAP_SEC)
         bubble: str | None = None
         if anim == "taskbar_rest" and self._rng.random() < 0.45:
             bubble = "Aconchego~"
@@ -1607,6 +1830,15 @@ class CatBrain:
         if self.stationary:
             self._enter_stationary_pose(initial=True)
             return
+        if self._errand:
+            self._run_errand()
+            return
+        if self._news:
+            self._tell_news()
+            return
+        if self.laser:
+            self._chase_laser()
+            return
         if self.typing:
             self._join_typing()
             return
@@ -1697,8 +1929,20 @@ class CatBrain:
             self._walk_back_inward("edge_react_return", False)
             return
 
+        if self._errand:
+            self._run_errand()
+            return
+        if self._news:
+            self._tell_news()
+            return
+        if self.laser:
+            self._chase_laser()
+            return
         if self.typing:
             self._join_typing()
+            return
+        if self.night and self._rng.random() < NIGHT_NAP_CHANCE:
+            self._enter_pose("taskbar_sleep", "sleep", self._rng.uniform(*NIGHT_NAP_SEC))
             return
 
         prey = self._prey_dx() if self._mouse_still < PREY_RESTS_SEC and self._hunt_cooldown <= 0.0 else None
@@ -1796,6 +2040,30 @@ class CatBrain:
             self._enter_pose("taskbar_wake", "wake_yawn", ANIM_FRAME_COUNTS["wake_yawn"] / MASTER_FPS, bubble="Uaaah~")
         elif self._auto_phase == "taskbar_wake":
             self._enter_pose("taskbar_stretch", "hover_stretch", ANIM_FRAME_COUNTS["hover_stretch"] / MASTER_FPS)
+        elif self._auto_phase == "prop_approach":
+            self._reach_prop()
+        elif self._auto_phase == "ball_watch":
+            self._run_errand()
+        elif self._auto_phase == "eat_food":
+            self._finish_errand(BOWL_STAYS_SEC)
+            self._enter_pose("taskbar_groom", "groom", 3.0 * ANIM_FRAME_COUNTS["groom"] / MASTER_FPS, bubble="Que delícia~")
+            self._emit_particles(_KNEAD_HEARTS)
+        elif self._auto_phase == "ball_pick":
+            if self.prop is None or self.prop.kind != "ball" or self.prop.vx:  # taken from under its nose
+                self._run_errand()
+                return
+            self.prop.carried = True
+            self._start_linear_move("ball_return", "trot_run", self.prop.home_x, self.y, TROT_RUN_SPEED)
+        elif self._auto_phase == "ball_return":
+            if self.prop is not None and self.prop.carried:
+                self._enter_pose("ball_drop", "eat", 0.3)
+            else:
+                self._run_errand()
+        elif self._auto_phase == "ball_drop":
+            self.drop_ball()
+            self._finish_errand(BALL_STAYS_SEC)
+            self._enter_taskbar_sit(2.5)
+            self._set_bubble("De novo?", 2.0)
         elif self._auto_phase == "taskbar_hunt":
             self._pounce()
         elif self._auto_phase == "pounce":
@@ -1805,7 +2073,7 @@ class CatBrain:
         elif self._auto_phase == "edge_hide":
             self._walk_back_inward("edge_hide_return", False)
         elif self._auto_phase == "taskbar_walk":
-            if not self.typing and self._can_leap() and self._rng.random() < 0.45:
+            if not (self.typing or self._errand or self.laser) and self._can_leap() and self._rng.random() < 0.45:
                 self._start_jump_to_desktop()
             else:
                 self._enter_taskbar_sit()
@@ -1981,6 +2249,7 @@ class CatBrain:
         self._hunt_cooldown = max(0.0, self._hunt_cooldown - dt)
         self._mouse_still += dt
         self._caret_still += dt
+        self._step_prop(dt, hold)
 
         self._update_particles(dt, hold)
         if not self._dragging:

@@ -58,6 +58,7 @@ EXPECTED_ANIMATIONS = (
     "dizzy",
     "hang_top",
     "box_sit",
+    "eat",
 )
 
 EXPECTED_FRAME_COUNTS = {
@@ -95,6 +96,7 @@ EXPECTED_FRAME_COUNTS = {
     "dizzy": 192,
     "hang_top": 200,
     "box_sit": 192,
+    "eat": 144,
 }
 
 GROUNDED_ANIMATIONS = (
@@ -119,6 +121,7 @@ GROUNDED_ANIMATIONS = (
     "hover_stretch",
     "click_meow",
     "click_holy_blessing",
+    "eat",
 )
 
 EXPECTED_VFX = (
@@ -217,7 +220,7 @@ class TestSpritesContract(unittest.TestCase):
         import sprites
 
         self.assertEqual(set(sprites.ANIMATION_KEYS), set(EXPECTED_ANIMATIONS))
-        self.assertEqual(len(sprites.ANIMATION_KEYS), 34)
+        self.assertEqual(len(sprites.ANIMATION_KEYS), 35)
         self.assertEqual(sprites.ANIM_FRAME_COUNTS, EXPECTED_FRAME_COUNTS)
 
         target_px = sprites.SIZE_PRESETS["medium"]
@@ -565,6 +568,8 @@ class TestWinScreenAndNoWindowEnumeration(unittest.TestCase):
             "main.py",
             "install_shortcuts.py",
             "transitions.py",
+            "routine.py",
+            "sounds.py",
         ):
             with open(os.path.join(APP_DIR, fname), "r", encoding="utf-8") as fh:
                 src = fh.read()
@@ -2688,6 +2693,234 @@ class TestFloorOnlyGravityAndCaptureFixes(unittest.TestCase):
         at = (cat.x, cat.y)
         self._type(cat, 10.0, cat.x + 98, 1000, step=1.0)
         self.assertEqual((cat.x, cat.y), at)
+
+    def _run_until(self, cat, body, done, minutes: float = 1.0) -> list:
+        seen = []
+        while not done():
+            seen.append(body.tick(1 / 144))
+            self.assertLess(len(seen), 144 * 60 * minutes, f"stuck in {cat._auto_phase}")
+        return seen
+
+    def test_cat_walks_to_the_bowl_empties_it_and_grooms(self) -> None:
+        for mode in ("taskbar_only", "roam_all"):
+            for x in (0.0, 860.0, 1724.0):
+                cat, body = self._floor_cat(mode, x)
+                cat.offer_food()
+                bowl = cat.prop
+                self._run_until(cat, body, lambda: cat.anim == "eat" and not body._clips)
+                self.assertLessEqual(abs(bowl.x - cat.x - cat._bowl_x(cat.facing)), 1.0, "the mouth misses the bowl")
+                self._run_until(cat, body, lambda: cat.anim == "groom")
+                self.assertLess(bowl.full, 0.02)
+                self._run_until(cat, body, lambda: cat.prop is None)
+                self.assertFalse(cat._errand)
+
+    def test_startled_cat_goes_back_to_its_bowl(self) -> None:
+        cat, body = self._floor_cat()
+        cat.offer_food()
+        self._run_until(cat, body, lambda: cat.prop.full < 0.5)
+        cat.on_drag_start(int(cat.x) + 100, 960)
+        cat.on_drag_move(300, 500)
+        for _ in range(100):
+            body.tick(1 / 144)
+        left = cat.prop.full
+        self.assertGreater(left, 0.4, "it ate while held in the air")
+        cat.on_drag_end()
+        self._run_until(cat, body, lambda: cat.anim == "eat")
+        self.assertEqual(cat.prop.full, left)
+        self._run_until(cat, body, lambda: cat.prop is None)
+
+    def test_cat_fetches_the_ball_back_to_where_it_was_thrown(self) -> None:
+        for mode, start in (("taskbar_only", (400, 500)), ("roam_all", (1700, 900)), ("taskbar_only", (1900, 1079))):
+            cat, body = self._floor_cat(mode)
+            cat.throw_ball(*start)
+            home = cat.prop.home_x
+            seen = self._run_until(cat, body, lambda: cat.prop.carried)
+            self.assertIn("hunt_wiggle", {s.anim for s in seen}, "it did not wait for the ball to stop")
+            self.assertGreater(cat.prop.bounces, 1)
+            self._run_until(cat, body, lambda: not cat._errand)
+            self.assertLessEqual(abs(cat.x - home), 0.35 * cat.sprite_w)  # a whole number of strides
+            self.assertFalse(cat.prop.carried)
+
+    def test_dropped_ball_is_fetched_again(self) -> None:
+        cat, body = self._floor_cat()
+        cat.throw_ball(400, 500)
+        self._run_until(cat, body, lambda: cat._auto_phase == "ball_return")
+        cat.on_click(int(cat.x) + 98, int(cat.y))
+        cat.drop_ball()  # main.py does this as soon as a pose without a mouth position shows
+        self._run_until(cat, body, lambda: cat.prop.carried)
+        self._run_until(cat, body, lambda: not cat._errand)
+
+    def test_errands_survive_windows_edges_and_a_busy_user(self) -> None:
+        import random
+
+        for seed in range(6):
+            rng = random.Random(seed)
+            cat, body = self._floor_cat("roam_all" if seed % 2 else "taskbar_only")
+            cat._rng.seed(seed)
+            last = None
+            for n in range(144 * 90):
+                if n % 2000 == 500:
+                    rng.choice((cat.offer_food, lambda: cat.throw_ball(rng.uniform(0, 1920), rng.uniform(0, 1079))))()
+                if n % 3000 == 1500:
+                    cat.update_window_ledges(rng.choice(((), ((300, 1200, 600, 5),))))
+                if rng.random() < 0.002:
+                    rng.choice((cat.on_click, cat.on_hover_enter))(int(cat.x) + 98, int(cat.y) + 98)
+                    if cat.prop is not None and cat.prop.carried and cat.reacting:
+                        cat.drop_ball()
+                st = body.tick(1 / 144)
+                frame = (st.anim, st.frame_idx, st.facing)
+                if last is not None and not st.dissolve:
+                    self.assertTrue(self._continuous(last, frame), f"{last} -> {frame} (seed {seed}, tick {n})")
+                last = frame
+            cat.update_window_ledges(())
+            self._run_until(cat, body, lambda: not cat._errand, 2.0)
+
+    def test_laser_is_chased_across_the_floor_and_forgotten_when_off(self) -> None:
+        cat, body = self._floor_cat(x=100.0)
+        cat.set_laser(True)
+        seen = set()
+        for n in range(144 * 20):
+            cat.update_cursor(1500 + 10 * (n // 14 % 2), 1000)
+            seen.add(body.tick(1 / 144).anim)
+        self.assertTrue({"trot_run", "hunt_wiggle", "jump"} <= seen, seen)
+        self.assertLess(abs(cat.x + 98 - 1500), 196 * 1.5)
+        cat.set_laser(False)
+        self._play_until_sitting(cat, body)
+
+    def test_cat_sleeps_more_at_night(self) -> None:
+        asleep = []
+        for night in (False, True):
+            cat, body = self._floor_cat()
+            cat.night = night
+            asleep.append(sum(body.tick(1 / 144).anim == "sleep" for _ in range(144 * 600)))
+        self.assertGreater(asleep[1], 2 * asleep[0])
+
+    def test_news_is_told_awake_even_by_a_cat_told_to_stay_put(self) -> None:
+        for stationary in (False, True):
+            cat, body = self._floor_cat()
+            cat.set_stationary(stationary)
+            cat.night = True
+            self._run_until(cat, body, lambda: cat.anim == "sleep", 5.0)
+            at = cat.x
+            cat.tell("pausa", "Hora de beber água!")
+            seen = self._run_until(cat, body, lambda: cat.bubble_text == "Hora de beber água!" and not body._clips, 0.25)
+            self.assertEqual(cat.telling, "Hora de beber água!")
+            self.assertTrue(seen)
+            if stationary:
+                self.assertEqual(cat.x, at)
+
+
+class TestRoutineAndSounds(unittest.TestCase):
+    def test_greetings_come_once_a_day_even_after_a_restart(self) -> None:
+        from datetime import datetime
+
+        from routine import Routine
+
+        morning = datetime(2027, 1, 1, 8)
+        routine = Routine()
+        self.assertEqual([k for k, _ in routine.due(morning, 3.0, 0.0, "", True)], ["festa", "dia"])
+        self.assertEqual(Routine(routine.greeted).due(morning, 3.0, 0.0, "", True), [])
+        self.assertEqual(routine.due(datetime(2027, 1, 2, 15), 3.0, 0.0, "", True), [])
+        self.assertEqual(routine.due(datetime(2027, 1, 3, 8), 3.0, 0.0, "", True), [("dia", "Bom dia!")])
+
+    def test_special_days_and_birthdays(self) -> None:
+        from datetime import date
+
+        from routine import parse_birthday, special_day
+
+        self.assertEqual(parse_birthday(" 7/3 "), "07/03")
+        self.assertEqual(parse_birthday(""), "")
+        for wrong in ("31/02", "abc", "12", "1/13", "1/1/1990"):
+            self.assertIsNone(parse_birthday(wrong), wrong)
+        self.assertEqual(special_day(date(2026, 12, 25)), "Feliz Natal!")
+        self.assertEqual(special_day(date(2027, 1, 1)), "Feliz Ano Novo!")
+        self.assertEqual(special_day(date(2027, 3, 7), "07/03"), "Feliz aniversário!")
+        self.assertEqual(special_day(date(2027, 2, 28), "29/02"), "Feliz aniversário!")
+        self.assertIsNone(special_day(date(2028, 2, 28), "29/02"))
+        self.assertIsNone(special_day(date(2027, 3, 8), "07/03"))
+
+    def test_break_reminder_counts_only_time_in_use(self) -> None:
+        from datetime import datetime
+
+        from routine import BREAK_AFTER_SEC, Routine
+
+        now = datetime(2027, 3, 8, 15)
+        routine = Routine()
+        self.assertEqual(routine.due(now, BREAK_AFTER_SEC - 10, 0.0, "", True), [])
+        self.assertEqual(routine.due(now, 3.0, 400.0, "", True), [])  # got up: starts again
+        self.assertEqual(routine.due(now, BREAK_AFTER_SEC - 10, 0.0, "", True), [])
+        self.assertEqual(routine.due(now, 10.0, 0.0, "", True)[0][0], "pausa")
+        self.assertEqual(routine.due(now, BREAK_AFTER_SEC, 0.0, "", False), [])  # turned off
+
+    def test_sounds_exist_and_follow_only_what_the_user_asked_for(self) -> None:
+        import wave
+
+        import sounds
+
+        for name in (*sounds.MEOWS, *sounds.LOOPS.values(), "bolinha"):
+            with wave.open(str(sounds.SOUNDS_DIR / f"{name}.wav")) as wav:
+                self.assertEqual((wav.getsampwidth(), wav.getcomptype()), (2, "NONE"), name)
+        played = []
+        with mock.patch.object(sounds.winsound, "PlaySound", lambda name, flags: played.append(name and os.path.basename(name))):
+            player = sounds.Sounds()
+            for pose in (None, "hover_purr", "hover_purr", None, "click_meow", None):
+                player.follow(pose)
+            player.enabled = False
+            player.follow("eat")
+            player.once("bolinha")
+            deadline = time.monotonic() + 2.0
+            while len(played) < 3 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.05)
+        self.assertEqual(played[:2], ["ronronar.wav", None])
+        self.assertEqual(len(played), 3)
+        self.assertIn(played[2].removesuffix(".wav"), sounds.MEOWS)
+
+    def test_food_toys_and_profile_from_the_menu(self) -> None:
+        import tempfile
+
+        import main
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(main, "is_busy_fullscreen", return_value=False):
+            path = os.path.join(tmp, "s.json")
+            app = main.GatoMatzApp(size_name="small", stationary=True, enable_tray=False, persist_settings=True, settings_path=path)
+            try:
+                self.assertEqual(app.name, "Matz")
+                app.sounds.enabled = False
+                app._handle_action("give_food")
+                self.assertFalse(app.stationary)
+                self.assertEqual(app.brain.prop.kind, "bowl")
+                app._step(0.01)
+                self.assertIsNotNone(app.prop_window._key)
+                app._handle_action("throw_ball")
+                self.assertEqual(app.brain.prop.kind, "ball")
+                for _ in range(3000):
+                    app._step(1 / 60)
+                    if app.brain.prop.carried and app._last_state.anim == "trot_run":
+                        break
+                self.assertTrue(app.brain.prop.carried)
+                self.assertLess(abs(app.brain.prop.x - app.brain.x - app.sprite_w / 2), app.sprite_w * 0.6)
+                app._handle_action("toggle_laser")
+                app._step(0.01)
+                self.assertIsNotNone(app.laser_window._key)
+                app._handle_action("edit_profile")
+                dialog = app._profile
+                dialog.birthday.insert(0, "40/13")
+                dialog.save()
+                self.assertTrue(dialog.win.winfo_exists())
+                dialog.birthday.delete(0, tk.END)
+                dialog.birthday.insert(0, "7/3")
+                dialog.name.delete(0, tk.END)
+                dialog.name.insert(0, "  Bola   de Neve ")
+                dialog.save()
+                app._handle_action("toggle_break_reminder")
+            finally:
+                app.close()
+            app = main.GatoMatzApp(size_name="small", enable_tray=False, persist_settings=True, settings_path=path)
+            try:
+                self.assertEqual((app.name, app.birthday, app.break_reminder), ("Bola de Neve", "07/03", False))
+            finally:
+                app.close()
 
 
 if __name__ == "__main__":

@@ -22,7 +22,7 @@ _HOME: dict[str, str] = {
         (
             "walk", "trot_run", "climb_edge", "jump", "dragged", "drag_lift", "edge_peek", "corner_stretch",
             "edge_react", "scratch_edge", "play_yarn", "hover_stretch", "click_happy_hop", "hunt_wiggle", "edge_hide",
-            "fall_twist", "dizzy", "hang_top", "box_sit",
+            "fall_twist", "dizzy", "hang_top", "box_sit", "eat",
         ),
         STAND,
     ),

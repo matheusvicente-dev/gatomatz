@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import tkinter as tk
 from typing import Any
 
 from PIL import Image
@@ -13,10 +14,11 @@ from win_screen import (
 )
 
 GA_ROOT = 2
-GW_HWNDNEXT = 2
+GW_HWNDNEXT, GW_HWNDPREV = 2, 3
 GWL_EXSTYLE = -20
 
 WS_EX_TOPMOST = 0x00000008
+WS_EX_TRANSPARENT = 0x00000020
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_LAYERED = 0x00080000
 WS_EX_APPWINDOW = 0x00040000
@@ -508,3 +510,50 @@ class WindowController:
 
         self._z_mode = target_mode
         return target_mode
+
+
+class OverlayWindow:
+    """Small transparent window beside the cat's: the bowl, the ball or the laser dot. It never takes the focus."""
+
+    def __init__(self, root: tk.Misc, click_through: bool = False) -> None:
+        self.win = tk.Toplevel(root, bd=0, highlightthickness=0)
+        self.win.overrideredirect(True)
+        self.win.geometry("1x1+0+0")
+        self.win.update_idletasks()
+        self._ctrl = WindowController(self.win)
+        self._ctrl.apply_no_activate_styles(layered=True)
+        if click_through:
+            _set_window_long_ptr(
+                wintypes.HWND(self._ctrl.hwnd), GWL_EXSTYLE, self._ctrl.get_exstyle() | WS_EX_TRANSPARENT
+            )
+        self._key: Any = None
+
+    def draw(self, image: Image.Image, x: int, y: int, key: Any) -> None:
+        """Show ``image`` with its top-left corner at (x, y); ``key`` tells whether it is the one already there."""
+        if key != self._key:
+            self._key = key
+            self._ctrl.update_layered_frame(image, x, y)
+        else:
+            self._ctrl.move_no_activate(x, y)
+
+    def hide(self) -> None:
+        if self._key is not None:
+            self._key = None
+            self._ctrl.update_layered_frame(Image.new("RGBA", (1, 1)), 0, 0)
+
+    def stack_above(self, other: WindowController) -> None:
+        """Right in front of the cat, on whatever layer it is."""
+        hwnd, flags = wintypes.HWND(self._ctrl.hwnd), SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER
+        if self._ctrl.is_topmost() != other.is_topmost():
+            _user32.SetWindowPos(hwnd, _hwnd_arg(HWND_TOPMOST if other.is_topmost() else HWND_NOTOPMOST), 0, 0, 0, 0, flags)
+        front = _user32.GetWindow(wintypes.HWND(other.hwnd), GW_HWNDPREV)
+        if front != self._ctrl.hwnd:
+            _user32.SetWindowPos(hwnd, front or _hwnd_arg(HWND_TOP), 0, 0, 0, 0, flags)
+
+    def keep_on_top(self) -> None:
+        if not self._ctrl.is_topmost():
+            flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER
+            _user32.SetWindowPos(wintypes.HWND(self._ctrl.hwnd), _hwnd_arg(HWND_TOPMOST), 0, 0, 0, 0, flags)
+
+    def close(self) -> None:
+        self._ctrl.cleanup()

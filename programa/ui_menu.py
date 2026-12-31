@@ -7,6 +7,7 @@ import math
 import tkinter as tk
 from typing import Any, Callable
 
+from routine import parse_birthday
 from sprites import DEFAULT_FPS, FPS_OPTIONS
 
 TRANSPARENT_KEY = "#ff00ff"
@@ -26,6 +27,9 @@ DANGER_TEXT = "#f27474"
 DANGER_HOVER_BG = "#2f1d23"
 SWITCH_OFF_BG = "#2b2b38"
 SWITCH_OFF_BORDER = "#3a3a4b"
+
+DEFAULT_NAME = "Matz"
+NAME_MAX = 20
 
 MENU_WIDTH = 252
 CARD_RADIUS = 12
@@ -60,6 +64,10 @@ class MenuState:
     follow_typing: bool = True
     startup_enabled: bool = True
     fps: int = DEFAULT_FPS
+    sounds: bool = True
+    break_reminder: bool = True
+    laser: bool = False
+    name: str = DEFAULT_NAME
 
 
 @dataclass
@@ -265,9 +273,9 @@ class DarkContextMenu:
     def _compute_height(state: MenuState) -> int:
         caption_h = 16 if state.auto_size else 0
         # Top pad (10) + summon (32+5) + stationary (28+4) + divider (5)
-        # + mode (16+28+6) + size (16+28+caption_h+6) + fps (16+28+6) + interact (16+26+5)
-        # + divider (5) + toggles (26+3+26+3+26+5) + divider (5) + quit (28) + bottom pad (10)
-        return 418 + caption_h
+        # + food and toys (16+28+6) + mode (16+28+6) + size (16+28+caption_h+6) + fps (16+28+6) + interact (16+26+5)
+        # + divider (5) + toggles (5*26+4*3+5) + profile (26+5) + divider (5) + quit (28) + bottom pad (10)
+        return 557 + caption_h
 
     @staticmethod
     def _clamp_position(
@@ -362,6 +370,40 @@ class DarkContextMenu:
         # Divider
         canvas.create_line(x_left, y, x_right, y, fill=DIVIDER_COLOR, width=1)
         y += 5
+
+        # Food and toys (Comida | Bolinha | Laser)
+        canvas.create_text(
+            x_left + 2,
+            y + 6,
+            text="CUIDAR E BRINCAR",
+            font=FONT_HEADER,
+            fill=TEXT_MUTED,
+            anchor=tk.W,
+        )
+        y += 16
+        care_defs = [
+            ("give_food", "Comida", False),
+            ("throw_ball", "Bolinha", False),
+            ("toggle_laser", "Laser", state.laser),
+        ]
+        care_w = (content_w - 2 * 6) // 3
+        for i, (action, label, is_active) in enumerate(care_defs):
+            self._regions.append(
+                _HitRegion(
+                    key=action,
+                    x1=x_left + i * (care_w + 6),
+                    y1=y,
+                    x2=x_left + i * (care_w + 6) + care_w,
+                    y2=y + 28,
+                    action=action,
+                    payload=None,
+                    kind="segment" if is_active else "button",
+                    active=is_active,
+                    label=label,
+                    radius=7,
+                )
+            )
+        y += 28 + 6
 
         # 3. Mode segmented control
         canvas.create_text(
@@ -600,7 +642,7 @@ class DarkContextMenu:
         canvas.create_line(x_left, y, x_right, y, fill=DIVIDER_COLOR, width=1)
         y += 5
 
-        # 7. Preferences toggles (Mostrar falas / Companhia ao digitar / Iniciar com Windows)
+        # 7. Preferences toggles
         self._regions.append(
             _HitRegion(
                 key="show_bubbles",
@@ -637,6 +679,40 @@ class DarkContextMenu:
 
         self._regions.append(
             _HitRegion(
+                key="sounds",
+                x1=x_left,
+                y1=y,
+                x2=x_right,
+                y2=y + 26,
+                action="toggle_sounds",
+                payload=None,
+                kind="toggle",
+                active=state.sounds,
+                label="Sons",
+                radius=7,
+            )
+        )
+        y += 26 + 3
+
+        self._regions.append(
+            _HitRegion(
+                key="break_reminder",
+                x1=x_left,
+                y1=y,
+                x2=x_right,
+                y2=y + 26,
+                action="toggle_break_reminder",
+                payload=None,
+                kind="toggle",
+                active=state.break_reminder,
+                label="Lembrete de pausa",
+                radius=7,
+            )
+        )
+        y += 26 + 3
+
+        self._regions.append(
+            _HitRegion(
                 key="startup_enabled",
                 x1=x_left,
                 y1=y,
@@ -647,6 +723,23 @@ class DarkContextMenu:
                 kind="toggle",
                 active=state.startup_enabled,
                 label="Iniciar com o Windows",
+                radius=7,
+            )
+        )
+        y += 26 + 5
+
+        self._regions.append(
+            _HitRegion(
+                key="profile",
+                x1=x_left,
+                y1=y,
+                x2=x_right,
+                y2=y + 26,
+                action="edit_profile",
+                payload=None,
+                kind="button",
+                active=False,
+                label="Nome e aniversário...",
                 radius=7,
             )
         )
@@ -668,7 +761,7 @@ class DarkContextMenu:
                 payload=None,
                 kind="danger",
                 active=False,
-                label="Fechar gatinho",
+                label=f"Fechar {state.name}",
                 radius=8,
             )
         )
@@ -921,3 +1014,45 @@ class DarkContextMenu:
         if event.widget is not self._win:
             return
         self.hide()
+
+
+class ProfileDialog:
+    """Asks for the cat's name and the user's birthday. The cat goes on living while it is open."""
+
+    def __init__(self, parent: tk.Misc, name: str, birthday: str, on_save: Callable[[str, str], None]) -> None:
+        self._on_save = on_save
+        self.win = win = tk.Toplevel(parent, bg=CARD_BG, padx=18, pady=14)
+        win.title("GatoMatz")
+        win.resizable(False, False)
+        win.wm_attributes("-topmost", True)
+        self.name = self._field("Nome do gato", name)
+        self.birthday = self._field("Seu aniversário (dia/mês, opcional)", birthday)
+        self.error = tk.Label(win, text="", bg=CARD_BG, fg=DANGER_TEXT, font=FONT_BODY)
+        self.error.pack(anchor=tk.W)
+        tk.Button(
+            win, text="Salvar", command=self.save, bg=ACCENT_GOLD, fg=ACCENT_TEXT, activebackground=ACCENT_GOLD_HOVER,
+            font=FONT_BODY_BOLD, relief=tk.FLAT, padx=18, pady=4,
+        ).pack(anchor=tk.E)
+        win.bind("<Return>", lambda _e: self.save())
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.update_idletasks()
+        x = (win.winfo_screenwidth() - win.winfo_reqwidth()) // 2
+        win.geometry(f"+{x}+{(win.winfo_screenheight() - win.winfo_reqheight()) // 2}")
+        self.name.focus_force()
+
+    def _field(self, label: str, value: str) -> tk.Entry:
+        tk.Label(self.win, text=label, bg=CARD_BG, fg=TEXT_SECONDARY, font=FONT_BODY).pack(anchor=tk.W)
+        entry = tk.Entry(
+            self.win, width=30, bg=SURFACE_BG, fg=TEXT_PRIMARY, insertbackground=TEXT_PRIMARY, font=FONT_BODY, relief=tk.FLAT,
+        )
+        entry.insert(0, value)
+        entry.pack(fill=tk.X, ipady=5, pady=(3, 10))
+        return entry
+
+    def save(self) -> None:
+        birthday = parse_birthday(self.birthday.get())
+        if birthday is None:
+            self.error.config(text="Escreva o dia e o mês, como 25/12.")
+            return
+        self._on_save(" ".join(self.name.get().split())[:NAME_MAX] or DEFAULT_NAME, birthday)
+        self.win.destroy()

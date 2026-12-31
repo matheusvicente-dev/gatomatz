@@ -1,4 +1,4 @@
-"""Cat sprites for the app: 34 animations + 46 transitions from the 3D render pack, and 8 3D reaction icons.
+"""Cat sprites for the app: 35 animations + 48 transitions from the 3D render pack, and 8 3D reaction icons.
 
 The Maine Coon is modelled and rendered in estudio-3d/ (cat3d.py anims) and packed by estudio-3d/pack.py.
 """
@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from functools import lru_cache
 import io
+import json
 import math
 from pathlib import Path
 import sys
@@ -18,6 +19,7 @@ from PIL import Image, ImageFilter, ImageOps
 # GatoMatz.exe unpacks imagens/ next to this code; in the source tree it is one folder up.
 IMAGES_DIR: Path = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent)) / "imagens"
 PACK_DIR: Path = IMAGES_DIR / "gato"
+PROPS_DIR: Path = IMAGES_DIR / "objetos"
 VFX_DIR: Path = IMAGES_DIR / "reacoes"
 TRAY_ICON_PATH: Path = IMAGES_DIR / "icone" / "gato.ico"
 
@@ -80,7 +82,7 @@ ANIMATION_KEYS: tuple[str, ...] = (
     "click_happy_hop",
     "click_belly_roll",
     "click_holy_blessing",
-    # Gravity, screen edges and props (7)
+    # Gravity, screen edges and props (8)
     "hunt_wiggle",
     "wake_yawn",
     "edge_hide",
@@ -88,6 +90,7 @@ ANIMATION_KEYS: tuple[str, ...] = (
     "dizzy",
     "hang_top",
     "box_sit",
+    "eat",
 )
 
 # Sprites are baked once at MASTER_FPS; lower FPS options just step over frames of the same pack.
@@ -130,6 +133,7 @@ ANIM_FRAME_COUNTS: dict[str, int] = {
     "dizzy": 192,
     "hang_top": 200,
     "box_sit": 192,
+    "eat": 144,
 }
 
 # Scruff held by the cursor, (x from the left, y from the top) as fractions of the frame facing right, for each
@@ -197,6 +201,16 @@ TRANSITION_FRAME_COUNTS: dict[str, int] = {
     "hang_top_out": 26,
     "box_sit_in": 186,
     "box_sit_out": 168,
+    "eat_in": 40,
+    "eat_out": 40,
+}
+
+# Mouth of the cat, (x, y) as fractions of the frame facing right, for each frame of the clips in which it eats or
+# carries the ball (estudio-3d/boca.py).
+MOUTH: dict[str, list[list[float]]] = json.loads((PACK_DIR / "boca.json").read_text(encoding="utf-8"))
+# Width of the bowl and the ball as a fraction of the cat's frame (estudio-3d/objetos.py).
+PROP_WIDTH: dict[str, float] = {
+    name: prop["largura"] for name, prop in json.loads((PROPS_DIR / "objetos.json").read_text(encoding="utf-8")).items()
 }
 
 VFX_KEYS: tuple[str, ...] = (
@@ -246,7 +260,7 @@ class _PackFrames(Sequence):
 
 
 def build_all_sprites(size_name: str = DEFAULT_SIZE) -> dict[str, dict[str, Sequence[Image.Image]]]:
-    """All 34 animations + 46 transitions ('right' and mirrored 'left') from the 3D render pack."""
+    """All 35 animations + 48 transitions ('right' and mirrored 'left') from the 3D render pack."""
     path = str(PACK_DIR / f"{SIZE_PRESETS[size_name]}.zip")
     _open_pack(path)  # fail at startup, not mid-animation, when the pack is missing
     return {
@@ -275,4 +289,19 @@ def build_vfx_sprites(size_name: str = DEFAULT_SIZE) -> dict[str, Image.Image]:
         aura = Image.new("RGBA", icon.size, _VFX_LIGHT.get(key, (24, 16, 10)))
         aura.putalpha(icon.getchannel("A").filter(ImageFilter.GaussianBlur(icon_px * 0.065)).point(lambda a: int(a * strength)))
         out[key] = Image.alpha_composite(aura, icon)
+    return out
+
+
+def build_props(size_name: str = DEFAULT_SIZE) -> dict[str, Image.Image]:
+    """Full and empty bowl, as one size standing on the same line, and the ball."""
+    out = {}
+    for name, width in PROP_WIDTH.items():
+        with Image.open(PROPS_DIR / f"{name}.png") as raw:
+            w = max(1, round(width * SIZE_PRESETS[size_name]))
+            small = raw.convert("RGBa").resize((w, max(1, round(raw.height * w / raw.width))), Image.Resampling.LANCZOS)
+        out[name] = small.convert("RGBA")
+    full, empty = out["potinho_cheio"], out["potinho_vazio"]
+    level = Image.new("RGBA", full.size)
+    level.paste(empty, (0, full.height - empty.height))
+    out["potinho_vazio"] = level
     return out

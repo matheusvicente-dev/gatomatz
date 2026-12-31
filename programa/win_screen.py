@@ -496,6 +496,25 @@ def is_desktop_foreground() -> bool:
     return _get_window_class(int(hwnd)) in _DESKTOP_CLASSES
 
 
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+def seconds_without_input() -> float:
+    """How long ago the mouse or keyboard was last used; Windows only tells the time, never what was typed."""
+    info = _LASTINPUTINFO(ctypes.sizeof(_LASTINPUTINFO))
+    if not _user32.GetLastInputInfo(ctypes.byref(info)):
+        return 0.0
+    now = ctypes.windll.kernel32.GetTickCount() & 0xFFFFFFFF
+    return ((now - info.dwTime) & 0xFFFFFFFF) / 1000.0
+
+
+def is_busy_fullscreen() -> bool:
+    """Whether a game, film or presentation fills the screen: no time for reminders."""
+    state = ctypes.c_int(0)
+    return ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) == 0 and state.value in (2, 3, 4)
+
+
 def is_foreground_fullscreen(
     screen_w: int,
     screen_h: int,

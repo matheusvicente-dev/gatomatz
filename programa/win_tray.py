@@ -30,6 +30,7 @@ LR_DEFAULTSIZE = 0x00000040
 IDI_APPLICATION = 32512
 
 NIM_ADD = 0x00000000
+NIM_MODIFY = 0x00000001
 NIM_DELETE = 0x00000002
 
 NIF_MESSAGE = 0x00000001
@@ -212,6 +213,10 @@ class TrayState:
     follow_typing: bool = True
     startup_enabled: bool = True
     fps: int = DEFAULT_FPS
+    sounds: bool = True
+    break_reminder: bool = True
+    laser: bool = False
+    name: str = "Matz"
 
 
 class SystemTrayIcon:
@@ -276,6 +281,11 @@ class SystemTrayIcon:
         nid = self._make_nid(hwnd, NIF_MESSAGE | NIF_ICON | NIF_TIP)
         return bool(_shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)))
 
+    def set_tooltip(self, text: str) -> None:
+        self.tooltip = text[:127]
+        if self._hwnd:
+            _shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self._make_nid(self._hwnd, NIF_TIP)))
+
     def _delete_icon(self, hwnd: int) -> None:
         if not hwnd:
             return
@@ -321,6 +331,14 @@ class SystemTrayIcon:
             stat_flags = MF_STRING | (MF_CHECKED if state.stationary else MF_UNCHECKED)
             actions[1002] = ("toggle_stationary", None)
             _user32.AppendMenuW(menu, stat_flags, 1002, "Ficar Parado")
+
+            for item_id, action, label, checked in (
+                (1040, "give_food", "Dar comida", False),
+                (1041, "throw_ball", "Jogar a bolinha", False),
+                (1042, "toggle_laser", "Laser", state.laser),
+            ):
+                actions[item_id] = (action, None)
+                _user32.AppendMenuW(menu, MF_STRING | (MF_CHECKED if checked else MF_UNCHECKED), item_id, label)
 
             if mode_menu:
                 actions[1003] = ("set_mode", "roam_all")
@@ -425,15 +443,25 @@ class SystemTrayIcon:
             typing_flags = MF_STRING | (MF_CHECKED if state.follow_typing else MF_UNCHECKED)
             _user32.AppendMenuW(menu, typing_flags, 1030, "Companhia ao digitar")
 
+            for item_id, action, label, checked in (
+                (1043, "toggle_sounds", "Sons", state.sounds),
+                (1044, "toggle_break_reminder", "Lembrete de pausa", state.break_reminder),
+            ):
+                actions[item_id] = (action, None)
+                _user32.AppendMenuW(menu, MF_STRING | (MF_CHECKED if checked else MF_UNCHECKED), item_id, label)
+
             startup_flags = MF_STRING | (
                 MF_CHECKED if state.startup_enabled else MF_UNCHECKED
             )
             actions[1010] = ("toggle_startup", None)
             _user32.AppendMenuW(menu, startup_flags, 1010, "Iniciar com o Windows")
 
+            actions[1045] = ("edit_profile", None)
+            _user32.AppendMenuW(menu, MF_STRING, 1045, "Nome e aniversário...")
+
             _user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             actions[1011] = ("quit", None)
-            _user32.AppendMenuW(menu, MF_STRING, 1011, "Fechar gatinho")
+            _user32.AppendMenuW(menu, MF_STRING, 1011, f"Fechar {state.name}")
 
             pt = wintypes.POINT()
             _user32.GetCursorPos(ctypes.byref(pt))

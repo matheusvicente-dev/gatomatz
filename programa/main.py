@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from datetime import datetime
 import json
 import math
 import os
@@ -15,33 +16,48 @@ from typing import Any
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
-from brain import CLICK_INTERACTIONS, HOVER_INTERACTIONS, CatBrain, Particle
+from brain import CLICK_INTERACTIONS, HOVER_INTERACTIONS, NEWS_SEC, PROP_FADE_SEC, CatBrain, Particle
 from install_shortcuts import (
     is_startup_enabled,
     set_startup_enabled as apply_startup_shortcut,
 )
+from routine import Routine, is_night, parse_birthday
+from sounds import Sounds
 from sprites import (
     ANIMATION_KEYS,
     DEFAULT_FPS,
     DEFAULT_SIZE,
     FPS_OPTIONS,
     MASTER_FPS,
+    MOUTH,
     SIZE_PRESETS,
     TRAY_ICON_PATH,
     build_all_sprites,
+    build_props,
     build_vfx_sprites,
 )
 from transitions import Transitions
-from ui_menu import DarkContextMenu, MenuState
-from win_screen import get_live_taskbar_icon_zones, get_screen_metrics, get_text_caret, get_window_ledges, is_desktop_foreground
+from ui_menu import DEFAULT_NAME, NAME_MAX, DarkContextMenu, MenuState, ProfileDialog
+from win_screen import (
+    get_live_taskbar_icon_zones,
+    get_screen_metrics,
+    get_text_caret,
+    get_window_ledges,
+    is_busy_fullscreen,
+    is_desktop_foreground,
+    seconds_without_input,
+)
 from win_tray import SystemTrayIcon, TrayState, claim_single_instance
-from win_window import WindowController
+from win_window import OverlayWindow, WindowController
 
 DRAG_THRESHOLD_PX = 6
 METRICS_REFRESH_SEC = 3.0
 TASKBAR_POLL_INTERVAL_SEC = 0.10
 STANDING_HEIGHT = 0.5  # of the sprite: free room the cat needs above a window to stand on it
 Z_SYNC_INTERVAL_SEC = 0.15
+
+NEWS_IN_FRONT_SEC = NEWS_SEC + 5.0  # a cat with something to say comes in front of the windows for a moment
+LASER_PX = 22
 
 BUBBLE_POP_SEC = 0.14
 BUBBLE_BG_RGBA = (255, 252, 247, 255)
@@ -94,6 +110,20 @@ def save_settings(data: dict[str, Any], settings_path: Path = SETTINGS_PATH) -> 
         )
     except Exception:
         pass
+
+
+def _laser_dot() -> Image.Image:
+    """Bright red dot with a soft glow."""
+    big = Image.new("L", (LASER_PX * 4,) * 2, 0)
+    c = LASER_PX * 2
+    ImageDraw.Draw(big).ellipse((c - 16, c - 16, c + 16, c + 16), fill=255)
+    glow = big.filter(ImageFilter.GaussianBlur(11)).point(lambda a: min(255, int(a * 1.3)))
+    dot = Image.new("RGBA", big.size, (255, 30, 30, 0))
+    dot.putalpha(ImageChops.lighter(glow, big))
+    core = Image.new("L", big.size, 0)
+    ImageDraw.Draw(core).ellipse((c - 7, c - 7, c + 7, c + 7), fill=255)
+    dot.paste((255, 225, 220, 255), mask=core.filter(ImageFilter.GaussianBlur(3)))
+    return dot.convert("RGBa").resize((LASER_PX,) * 2, Image.Resampling.LANCZOS).convert("RGBA")
 
 
 def _particle_fade(p: Particle) -> float:
@@ -207,6 +237,14 @@ class GatoMatzApp:
             self.show_bubbles = True
 
         self.follow_typing = bool(saved.get("follow_typing", True))
+        self.sounds = Sounds(bool(saved.get("sounds", True)))
+        self.break_reminder = bool(saved.get("break_reminder", True))
+        self.name = str(saved.get("name") or DEFAULT_NAME)[:NAME_MAX]
+        self.birthday = parse_birthday(str(saved.get("birthday") or "")) or ""
+        greeted = saved.get("greeted")
+        self.routine = Routine(greeted if isinstance(greeted, list) else None)
+        self._front_until = 0.0
+        self._bounces = 0
 
         wanted_fps = fps if fps is not None else saved.get("fps")
         self.fps = wanted_fps if wanted_fps in FPS_OPTIONS else DEFAULT_FPS
@@ -269,6 +307,12 @@ class GatoMatzApp:
         self.window_ctrl = WindowController(self.root)
         self.window_ctrl.apply_no_activate_styles(layered=True)
 
+        self.prop_window = OverlayWindow(self.root)
+        self.prop_window.win.bind("<ButtonRelease-1>", self._on_prop_click)
+        self.laser_window = OverlayWindow(self.root, click_through=True)
+        self._laser_img = _laser_dot()
+        self._profile: ProfileDialog | None = None
+
         # Pointer tracking state for distinguishing click vs drag.
         self._pointer_down = False
         self._is_dragging = False
@@ -324,7 +368,7 @@ class GatoMatzApp:
         """Start the Win32 notification icon."""
         self.tray_icon = SystemTrayIcon(
             icon_path=str(TRAY_ICON_PATH),
-            tooltip="GatoMatz",
+            tooltip=self.name,
             on_action=self._enqueue_tray_action,
             get_state=self._get_tray_state,
         )
@@ -348,6 +392,11 @@ class GatoMatzApp:
             {
                 "show_bubbles": self.show_bubbles,
                 "follow_typing": self.follow_typing,
+                "sounds": self.sounds.enabled,
+                "break_reminder": self.break_reminder,
+                "name": self.name,
+                "birthday": self.birthday,
+                "greeted": self.routine.greeted,
                 "fps": self.fps,
                 "auto_size": self.auto_size,
                 "size_name": self.size_name,
@@ -370,6 +419,10 @@ class GatoMatzApp:
             follow_typing=self.follow_typing,
             fps=self.fps,
             startup_enabled=self.startup_enabled,
+            sounds=self.sounds.enabled,
+            break_reminder=self.break_reminder,
+            laser=self.brain.laser,
+            name=self.name,
         )
 
     def _get_menu_state(self) -> MenuState:
@@ -386,6 +439,10 @@ class GatoMatzApp:
             follow_typing=self.follow_typing,
             fps=self.fps,
             startup_enabled=self.startup_enabled,
+            sounds=self.sounds.enabled,
+            break_reminder=self.break_reminder,
+            laser=self.brain.laser,
+            name=self.name,
         )
 
     def _handle_action(self, action: str, payload: Any = None) -> None:
@@ -403,6 +460,22 @@ class GatoMatzApp:
         elif action == "toggle_typing":
             self.follow_typing = not self.follow_typing
             self._save_current_settings()
+        elif action == "toggle_sounds":
+            self.sounds.enabled = not self.sounds.enabled
+            self._save_current_settings()
+        elif action == "toggle_break_reminder":
+            self.break_reminder = not self.break_reminder
+            self._save_current_settings()
+        elif action == "give_food":
+            self._let_walk()
+            self.brain.offer_food()
+        elif action == "throw_ball":
+            self._throw_ball(*self.root.winfo_pointerxy())
+        elif action == "toggle_laser":
+            self._let_walk()
+            self.brain.set_laser(not self.brain.laser)
+        elif action == "edit_profile":
+            self._edit_profile()
         elif action == "toggle_startup":
             target = (not self.startup_enabled) if payload is None else bool(payload)
             self.set_startup_enabled(target)
@@ -419,6 +492,43 @@ class GatoMatzApp:
             self._trigger_menu_hover()
         elif action == "quit":
             self.close()
+
+    def _let_walk(self) -> None:
+        """Food and toys are across the floor: a cat told to stay put is free again."""
+        if self.stationary:
+            self.set_stationary(False)
+
+    def _throw_ball(self, x: int, y: int) -> None:
+        self._let_walk()
+        self._bounces = 0
+        self.brain.throw_ball(x, y)
+
+    def _on_prop_click(self, event: tk.Event[Any]) -> None:
+        if self.brain.prop is not None and self.brain.prop.kind == "ball":
+            self._throw_ball(event.x_root, event.y_root)
+
+    def _edit_profile(self) -> None:
+        if self._profile is not None:
+            self._profile.win.destroy()
+        self._profile = ProfileDialog(self.root, self.name, self.birthday, self._save_profile)
+
+    def _save_profile(self, name: str, birthday: str) -> None:
+        self.name, self.birthday = name, birthday
+        if self.tray_icon is not None:
+            self.tray_icon.set_tooltip(name)
+        self._save_current_settings()
+
+    def _follow_routine(self, elapsed: float) -> None:
+        """Night naps, greetings and break reminders; a film or a game is never interrupted."""
+        now = datetime.now()
+        self.brain.night = is_night(now)
+        if is_busy_fullscreen():
+            return
+        news = self.routine.due(now, elapsed, seconds_without_input(), self.birthday, self.break_reminder and self.show_bubbles)
+        for kind, text in news:
+            self.brain.tell(kind, text)
+        if news:
+            self._save_current_settings()
 
     def _drain_tray_actions(self) -> None:
         """Execute queued tray actions safely on the Tk main thread."""
@@ -454,6 +564,7 @@ class GatoMatzApp:
                 "canvas_h": sprite_h + pad_top + pad_bottom,
                 "cat_photos": raw_sprites,
                 "vfx_photos": raw_vfx,
+                "props": build_props(size_name),
             }
             self._asset_cache[size_name] = entry
 
@@ -468,6 +579,7 @@ class GatoMatzApp:
         self.canvas_h = entry["canvas_h"]
         self.cat_photos = entry["cat_photos"]
         self.vfx_photos = entry["vfx_photos"]
+        self.props = entry["props"]
 
         self.canvas.config(width=self.canvas_w, height=self.canvas_h)
         self.root.geometry(f"{self.canvas_w}x{self.canvas_h}")
@@ -796,8 +908,51 @@ class GatoMatzApp:
                 win_x, win_y, self.canvas_w, self.canvas_h
             )
 
+    def _draw_prop(self, state: Any) -> None:
+        """Bowl or ball in its own window, just in front of the cat; and the laser dot at the pointer."""
+        prop = self.brain.prop
+        if prop is not None and prop.carried:
+            mouth = MOUTH.get(state.anim)
+            if mouth is None:
+                self.brain.drop_ball()
+            else:
+                mx, my = mouth[state.frame_idx % len(mouth)]
+                prop.x = state.x + self.sprite_w * (mx if state.facing == "right" else 1.0 - mx)
+                prop.y = state.y + self.sprite_h * my + 0.5 * self.props["bolinha"].height
+        if prop is None:
+            self.prop_window.hide()
+        else:
+            fade = 1.0 if prop.left is None else min(1.0, prop.left / PROP_FADE_SEC)
+            key = (prop.kind, self.size_name, round(prop.full, 2), round(prop.angle / 3.0), round(fade, 2))
+            if prop.kind == "bowl":
+                img = Image.blend(self.props["potinho_vazio"], self.props["potinho_cheio"], key[2])
+            else:
+                img = self.props["bolinha"].rotate(-3.0 * key[3], Image.Resampling.BICUBIC)
+            if fade < 1.0:
+                img = img.copy()
+                img.putalpha(img.getchannel("A").point(lambda a: int(a * fade)))
+            self.prop_window.draw(img, round(prop.x - img.width / 2), round(prop.y - img.height), key)
+        if self.brain.laser:
+            px, py = self.root.winfo_pointerxy()
+            self.laser_window.draw(self._laser_img, px - LASER_PX // 2, py - LASER_PX // 2, "laser")
+        else:
+            self.laser_window.hide()
+
+    def _make_sounds(self, state: Any) -> None:
+        prop = self.brain.prop
+        eating = state.anim == "eat" and prop is not None and prop.kind == "bowl"
+        self.sounds.follow(state.anim if self.brain.reacting or eating else None)
+        bounces = prop.bounces if prop is not None else 0
+        if bounces > self._bounces:
+            self.sounds.once("bolinha")
+        self._bounces = bounces
+
     def _step(self, dt: float) -> None:
         state = self.transitions.tick(dt)
+        if state.bubble_text and state.bubble_text == self.brain.telling:
+            self._front_until = time.monotonic() + NEWS_IN_FRONT_SEC
+            self.brain.telling = None
+        self._make_sounds(state)
 
         if self.demo_state and self.demo_state in self.cat_photos:
             self._demo_elapsed += dt
@@ -841,6 +996,7 @@ class GatoMatzApp:
         if state.bubble_text is None:
             self._bubble_text = None
         self._render_state(state, self._bubble_level, self._bubble_at)
+        self._draw_prop(state)
 
     def _tick(self) -> None:
         if self._closed:
@@ -858,6 +1014,7 @@ class GatoMatzApp:
         self._last_tick_time = now
 
         if now - self._last_metrics_time >= METRICS_REFRESH_SEC:
+            self._follow_routine(now - self._last_metrics_time)
             self._last_metrics_time = now
             self.metrics = get_screen_metrics()
             self.brain.update_metrics(self.metrics, self.sprite_w, self.sprite_h)
@@ -884,9 +1041,13 @@ class GatoMatzApp:
 
         if z_sync_due:
             self.window_ctrl.sync_z_order(
-                summoned=self.summoned,
+                summoned=self.summoned or now < self._front_until,
                 menu_open=self._menu_open,
             )
+            if self.brain.prop is not None:
+                self.prop_window.stack_above(self.window_ctrl)
+            if self.brain.laser:
+                self.laser_window.keep_on_top()
 
         if not self._closed:
             # Tk timers on Windows drift by up to 15 ms (33 ms asked gave 22 fps), so sleep to the exact deadline.
@@ -916,6 +1077,10 @@ class GatoMatzApp:
             except Exception:
                 pass
             self.tray_icon = None
+        self.sounds.stop()
+        for overlay in (getattr(self, "prop_window", None), getattr(self, "laser_window", None)):
+            if overlay is not None:
+                overlay.close()
         if getattr(self, "window_ctrl", None) is not None:
             try:
                 self.window_ctrl.cleanup()

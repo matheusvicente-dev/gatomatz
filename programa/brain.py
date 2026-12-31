@@ -1089,7 +1089,7 @@ class CatBrain:
         if abs(dx) > (short + 0.5) * self.sprite_w:
             x = self._clamp_x(self._mouse[0] - math.copysign(short * self.sprite_w, dx) - 0.5 * self.sprite_w)
             self._start_linear_move("laser_run", "trot_run", x, self.y, TROT_RUN_SPEED * 1.5)
-        elif self._mouse_still < PREY_RESTS_SEC:  # it leaps from there, or runs on if the dot got away
+        elif self._mouse_still < PREY_RESTS_SEC:
             self._face_for_dx(dx)
             self._enter_pose("taskbar_hunt", "hunt_wiggle", 0.4)
         else:
@@ -1104,16 +1104,12 @@ class CatBrain:
         return dx if in_reach else None
 
     def _pounce(self) -> None:
-        """Leap out of the stalking crouch to come down with the paws on the pointer; give up if it got away."""
-        dx = self._prey_dx()
-        if dx is None or (dx > 0.0) != (self.facing == "right"):
-            if self.laser:
-                self._chase_laser()
-            else:
-                self._enter_taskbar_sit()
-            return
+        """Leap out of the stalking crouch to come down with the paws on the pointer, or as near as it can if it got away."""
+        ahead = 1.0 if self.facing == "right" else -1.0
+        centre = self.x + 0.5 * self.sprite_w
+        reach = max(0.22, min(HUNT_FAR, ahead * (self._mouse[0] - centre) / self.sprite_w))  # never backwards
         self._move_start_x, self._move_start_y = self.x, self.y
-        self._move_target_x = self._clamp_x(self._mouse[0] - self.sprite_w * (0.72 if dx > 0.0 else 0.28))
+        self._move_target_x = self._clamp_x(centre + self.sprite_w * (ahead * (reach - 0.22) - 0.5))
         self._move_target_y = self._floor_y_for_x(self._move_target_x)
         up = self.y + self._ground_px() - self._mouse[1]
         clear = max(30.0, min(260.0, up - 0.35 * self.sprite_h))
@@ -1127,7 +1123,8 @@ class CatBrain:
     def _land_pounce(self) -> None:
         self.x, self.y = self._move_target_x, self._move_target_y
         paws = self.x + self.sprite_w * (0.72 if self.facing == "right" else 0.28)
-        caught = abs(self._mouse[0] - paws) <= 0.35 * self.sprite_w
+        up = self.y + self._ground_px() - self._mouse[1]
+        caught = abs(self._mouse[0] - paws) <= 0.35 * self.sprite_w and up <= HUNT_HIGH * self.sprite_h
         self._enter_taskbar_sit(1.3)
         self._set_bubble("Peguei!" if caught else "Quase...", 1.2)
         if caught:

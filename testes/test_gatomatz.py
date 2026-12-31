@@ -2805,6 +2805,8 @@ class TestFloorOnlyGravityAndCaptureFixes(unittest.TestCase):
                 frame = (st.anim, st.frame_idx, st.facing)
                 if last is not None and not st.dissolve:
                     self.assertTrue(self._continuous(last, frame), f"{last} -> {frame} (tick {n})")
+                if last is not None and last[0] == "hunt_wiggle" != st.anim:
+                    self.assertEqual(st.anim, "hunt_pounce_in", "it got ready to leap and did not")
                 last = frame
         cat, body = self._floor_cat(x=200.0)
         cat.set_laser(True)

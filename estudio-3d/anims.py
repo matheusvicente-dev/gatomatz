@@ -1705,7 +1705,7 @@ for _name, (_, _m, _moving) in LEADS.items():
         TRANSITIONS[f"{_name}_out"] = (_m, lambda t, name=_name, m=_m: _lead(name, 1.0 - (t * m + 1.0) / (m + 1.0), -1))
 
 
-RIG_REV = 3  # bump when rig, shape, fur, props, light or camera change: renders are cached by pose
+RIG_REV = 4  # bump when rig, shape, fur, props, light or camera change: renders are cached by pose
 
 
 def _rounded(v):

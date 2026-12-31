@@ -1087,7 +1087,8 @@ def setup_render(res: int = 512, samples: int = 64) -> None:
         return ob
 
     area("key", (0.9, -1.1, 1.2), 32.0, 1.2, (1.0, 0.94, 0.86))
-    area("rim", (-0.7, 0.9, 0.95), 24.0, 1.4, (1.0, 0.90, 0.78))
+    # Faint on purpose: any stronger, the fur edge glows and the small sprite gets a white outline on dark wallpapers
+    area("rim", (-0.7, 0.9, 0.95), 3.0, 1.4, (1.0, 0.90, 0.78))
     area("fill", (-0.3, -1.4, 0.25), 6.0, 1.5, (0.82, 0.88, 1.0))
     # Head coat only: keeps the key light from drawing a hard shadow edge down the face
     fill = area("face_fill", (1.3, 0.75, 0.55), 6.5, 1.8, (1.0, 0.96, 0.92))

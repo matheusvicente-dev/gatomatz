@@ -3,10 +3,11 @@
 Os sons são calculados pelo earshot 1.0.0 (código MIT, https://github.com/Leonxlnx/earshot) a partir
 de números aprendidos de gravações CC0 (domínio público) do BigSoundBank. Nenhuma gravação é copiada.
 
-Uso, com o Python onde o earshot está instalado:
+Uso, com o Python onde o earshot[listen] está instalado (o librosa vem junto):
     python ferramentas/gerar_sons.py            gera e confere
     python ferramentas/gerar_sons.py --conferir só confere os arquivos que já existem
 """
+import functools
 import sys
 import tempfile
 import wave
@@ -17,12 +18,16 @@ from scipy.signal import butter, resample_poly, sosfilt, sosfiltfilt
 
 TAXA = 44100
 PICO_DB = -12.0
-ALVO_DB = {"ronronar": -27.0, "comer": -26.0, "bolinha": -26.0}  # os que repetem ficam mais baixos
+ALVO_DB = {"ronronar": -27.0, "comer": -28.0, "bolinha": -26.0}  # os que repetem ficam mais baixos
 ALVO_MIADO_DB = -22.0
 PASTA = Path(__file__).resolve().parent.parent / "sons"
 LACOS = ("ronronar", "comer")
+# segundos (mínimo, máximo) e brilho máximo (centro do espectro, em Hz)
+LIMITES = {"miau1": (0.4, 1.05, 1800), "miau2": (0.4, 1.05, 1800), "miau3": (0.4, 1.05, 1800),
+           "ronronar": (6, 8.5, 1300), "comer": (3, 4.5, 2600), "bolinha": (0.2, 1, 1500)}
 
 
+@functools.lru_cache(maxsize=None)
 def tomada(desenho, semente=0, tom=0.0, **opcoes):
     """Um som do catálogo do earshot, mono, em 44100 Hz. tom: semitons (como fita: mais agudo = mais curto)."""
     import soundfile
@@ -51,67 +56,117 @@ def pontas(x, entra, sai):
     return x
 
 
-def miau(semente, inicio, fim, entra, sai, tom=0.0, grave=5000):
-    x = tomada("cat/meow", semente, tom)[int(inicio * TAXA):int(fim * TAXA)]
-    # aproxima as partes fortes das fracas: miado manso, sem grito
-    forca = np.sqrt(np.maximum(sosfiltfilt(butter(2, 12, fs=TAXA, output="sos"), x * x), 1e-8))
-    x = x * (forca / forca.max() + 0.05) ** -0.35
-    return pontas(passa(x, "lowpass", grave), entra, sai)
+def suave(x, hz):
+    return sosfiltfilt(butter(2, hz, fs=TAXA, output="sos"), x)
+
+
+def voz(x, ar, forma, grave):
+    """Separa a voz (harmônicos) do chiado e remonta com menos chiado e o desenho m-i-au mais claro.
+
+    ar: quanto do chiado fica; forma: força do desenho da boca; grave: dB a mais na nota principal.
+    """
+    import librosa
+    nota, tem_voz, _ = librosa.pyin(x.astype("f4"), fmin=250, fmax=1000, sr=TAXA, frame_length=2048, hop_length=256)
+    onde = np.flatnonzero(tem_voz)
+    f0 = suave(np.interp(np.arange(len(x)), onde * 256, nota[onde]), 20)
+    for _ in range(2):  # afina a nota pela fase do próprio som
+        giro = np.exp(-2j * np.pi * np.cumsum(f0) / TAXA)
+        c = suave((x * giro).real, 40) + 1j * suave((x * giro).imag, 40)
+        desvio = np.angle(c[1:] * np.conj(c[:-1])) * TAXA / (2 * np.pi)
+        peso = abs(c[1:]) ** 2 + 1e-9
+        f0[1:] += np.clip(suave(desvio * peso, 12) / np.maximum(suave(peso, 12), 1e-9), -25, 25)
+
+    fase = 2 * np.pi * np.cumsum(f0) / TAXA
+    u = np.linspace(0, 1, len(x))
+    boca1 = np.interp(u, [0, .12, .3, .55, .8, 1], [450, 600, 1000, 1250, 950, 600])  # m, i, a, u
+    boca2 = np.interp(u, [0, .12, .3, .55, .8, 1], [1500, 2300, 2700, 2000, 1450, 1100])
+    puro, novo = np.zeros(len(x)), np.zeros(len(x))
+    for k in range(1, int(9000 / f0.min()) + 1):
+        giro = np.exp(-1j * k * fase)
+        c = suave((x * giro).real, 28) + 1j * suave((x * giro).imag, 28)
+        harmonico = 2 * (c * np.conj(giro)).real * (k * f0 < 9000)
+        realce = (9 * np.exp(-((k * f0 - boca1) / 350) ** 2) + 8 * np.exp(-((k * f0 - boca2) / 450) ** 2)
+                  + 3 * (k * f0 > 900) + grave * (k == 1))
+        puro += harmonico
+        novo += harmonico * 10 ** (forma * realce / 20)
+    return novo * np.sqrt((puro ** 2).sum() / (novo ** 2).sum()) + ar * (x - puro)
+
+
+def miau(semente, inicio, fim, tom, entra, sai, ar=0.45, forma=1.0, grave=4.0, corte=0.03, firme=0.0):
+    """inicio e fim em segundos da tomada original; tom em semitons (mais grosso = mais comprido).
+
+    corte: tira o começo mais baixo que isso; firme: levanta as partes fracas, para o miado começar logo.
+    """
+    passo = 2 ** (tom / 12)
+    x = tomada("cat/meow", semente, tom)[int(inicio / passo * TAXA):int(fim / passo * TAXA)]
+    x = voz(x, ar, forma, grave)
+    x = x[int(np.argmax(abs(x) > corte * abs(x).max())):]
+    forca = np.sqrt(np.maximum(suave(x * x, 12), 0))
+    return pontas(x * (forca / forca.max() + 0.05) ** -firme, entra, sai)
 
 
 def ronronar():
-    x = passa(tomada("cat/purr", 0, dur=5.0), "lowpass", 12000)[:int(4.55 * TAXA)]
-    emenda = int(0.25 * TAXA)
-    n = len(x) - emenda
-    laco = x[:n].copy()
-    sobe = np.sin(np.linspace(0, np.pi / 2, emenda, endpoint=False))
-    laco[:emenda] = laco[:emenda] * sobe + x[n:] * np.cos(np.linspace(0, np.pi / 2, emenda, endpoint=False))
-
-    def envelope(hz):  # circular: o laço é repetido três vezes e fica o do meio
-        e = sosfiltfilt(butter(2, hz, fs=TAXA, output="sos"), np.tile(abs(laco), 3))[n:2 * n]
-        return np.maximum(e, 1e-4)
-
-    # a respiração já está na gravação; aqui entra o tremor de 25 batidas por segundo, um pouco irregular
-    sorte = np.random.default_rng(1)
-    t = np.arange(n) / n
-    batidas = round(25 * n / TAXA)  # número inteiro, para o laço fechar
-    fase = batidas * t + 0.9 * np.sin(4 * np.pi * t) / (2 * np.pi)
-    fase += 0.1 * sum(np.sin(2 * np.pi * (k * t + sorte.random())) for k in range(5, 40)) / np.sqrt(35)
-    forca = 10 ** (-4 * sorte.random(batidas) / 20)
-    forca = np.interp(fase % batidas, np.arange(batidas + 1), np.append(forca, forca[0]))
-    batida = forca * np.exp(2.2 * (np.cos(2 * np.pi * fase) - 1))
-    return laco * envelope(45) ** -0.2 * envelope(2.5) ** 0.17 * (0.35 + batida)
-
-
-def graos(ritmo, dur, sorte):
-    """Estalinhos: pedaços de 30 ms das mordidas, soltos ao acaso."""
-    n = int(0.03 * TAXA)
-    x = np.zeros(int(dur * TAXA) + n)
-    mordidas = [tomada("apple/bite", s, tom=4) for s in range(4)]
-    for _ in range(int(ritmo * dur)):
-        b = mordidas[sorte.integers(4)]
-        forca = np.convolve(b * b, np.ones(n), "valid")
-        i = sorte.choice(len(forca), p=forca / forca.sum())
-        pedaco = b[i:i + n] * np.sqrt(np.hanning(n))
-        j = int(sorte.beta(1.6, 2.2) * dur * TAXA)
-        x[j:j + n] += pedaco / abs(pedaco).max() * 10 ** (-sorte.uniform(0, 14) / 20)
-    return x
+    """Pulsos graves, um a um, tirados do ronronado: cada um com tempo, força e timbre um pouco diferentes."""
+    sorte = np.random.default_rng(3)
+    n = 8 * TAXA
+    laco = np.zeros(n)
+    tam, ataque = int(0.085 * TAXA), 0.012
+    k = np.arange(tam) / TAXA
+    molde = np.where(k < ataque, np.sin(np.pi * k / ataque / 2) ** 2, np.exp(-(k - ataque) / 0.022))
+    molde *= np.minimum(1, (tam / TAXA - k) / 0.01)
+    # começo, duração, força, pulsos por segundo, tom, trecho: inspira, expira, inspira, expira
+    for sopro, (inicio, dura, forca, ritmo, tom, trecho) in enumerate((
+            (0.0, 1.75, 0.65, 26.5, 1.0, 0.0), (1.85, 2.1, 1.0, 23.5, -1.0, 1.1),
+            (4.1, 1.6, 0.58, 27.0, 1.3, 0.0), (5.8, 2.1, 0.92, 24.0, -0.8, 2.3))):
+        fonte = passa(tomada("cat/purr", sopro % 3, dur=5.0)[:int(4.3 * TAXA)], "highpass", 50)
+        energia = suave(fonte ** 2, 60)
+        t = deriva = 0.0
+        while t < dura:
+            u = t / dura
+            sopra = np.sin(np.pi * min(1, u / 0.3) / 2) * np.cos(np.pi * max(0, (u - 0.6) / 0.4) / 2) ** 0.8
+            centro = int(np.clip(trecho + t % 1.0 + sorte.normal(0, 0.035), 0.03, 4.0) * TAXA)
+            janela = int(0.02 * TAXA)
+            pulso = centro - janela + int(np.argmax(energia[max(0, centro - janela):centro + janela]))
+            pulso = max(0, pulso - int(ataque * TAXA))
+            g = np.interp(pulso + np.arange(tam) * 2 ** (tom / 12), np.arange(len(fonte)), fonte) * molde
+            g *= max(sopra, 0.12) * forca * 10 ** (np.clip(sorte.normal(0, 1.5), -3, 3) / 20) / np.sqrt((g * g).sum())
+            np.add.at(laco, (int((inicio + t) * TAXA) + np.arange(tam)) % n, g)
+            deriva = 0.8 * deriva + sorte.normal(0, 0.025)
+            t += (1 + deriva + sorte.normal(0, 0.05)) / ritmo
+    dois = passa(np.tile(laco, 2), "lowpass", 4500)
+    # reforço acima de 300 Hz: caixa de notebook não toca o grave
+    return (dois + 1.5 * passa(dois, "highpass", 300, 1))[n:]
 
 
 def comer():
-    """Três mordidas por segundo; o que passa do fim volta para o começo, então o laço não tem emenda."""
-    sorte = np.random.default_rng(9)
-    laco = np.zeros(TAXA)
-
-    def poe(x, quando, ganho):
-        np.add.at(laco, (int(quando * TAXA) + np.arange(len(x))) % TAXA, x * ganho)
-
-    for k, (quando, ganho) in enumerate(((0.0, 1.0), (0.33, 0.7), (0.66, 0.9))):
-        x = tomada("apple/bite", k, tom=2)
-        poe(x / abs(x).max(), quando, ganho)
-        poe(graos(90, 0.2, sorte), quando + 0.06, 0.5)
-    tres = np.tile(laco, 3)
-    return passa(passa(tres, "highpass", 180), "lowpass", 6000)[TAXA:2 * TAXA]
+    """Mastigar abafado, 4 s, cada mordida diferente; o que passa do fim volta para o começo."""
+    sorte = np.random.default_rng(5)
+    n = 4 * TAXA
+    laco = np.zeros(n)
+    mordidas = [tomada("apple/bite", s) for s in range(6)]
+    pausas = sorte.uniform(0.85, 1.15, 10)
+    pausas[5] *= 1.25
+    miolo = int(0.03 * TAXA)
+    for quando in np.append(0, np.cumsum(pausas)[:-1]) / pausas.sum() * 4:
+        b = mordidas[sorte.integers(6)]
+        b = np.interp(np.arange(0, len(b) - 1, 2 ** (sorte.uniform(-2.5, 1.5) / 12)), np.arange(len(b)), b)
+        c = int(np.argmax(np.convolve(b * b, np.ones(2000), "same")))
+        b = b[max(0, c - int(0.13 * TAXA)):c + int(0.13 * TAXA)]
+        farelo = np.zeros(int(0.24 * TAXA))
+        for _ in range(int(sorte.integers(9, 17))):
+            s = mordidas[sorte.integers(6)]
+            energia = np.convolve(s * s, np.ones(miolo), "valid")
+            i = sorte.choice(len(energia), p=energia / energia.sum())
+            s = s[i:i + miolo] * np.hanning(miolo)
+            j = int(sorte.beta(1.8, 2) * (len(farelo) - miolo))
+            farelo[j:j + miolo] += s / abs(s).max() * 10 ** (-sorte.uniform(0, 12) / 20)
+        for x, atraso in ((pontas(b / np.sqrt((b * b).mean()), 0.045, 0.1), 0), (pontas(1.6 * farelo, 0.03, 0.08), 0.05)):
+            lugar = (int((quando + atraso) * TAXA) + np.arange(len(x))) % n
+            np.add.at(laco, lugar, x * sorte.uniform(0.7, 1))
+    tres = passa(passa(np.tile(laco, 3), "highpass", 140), "lowpass", 2400)
+    forca = np.sqrt(np.maximum(suave(tres * tres, 60), 1e-9))
+    tres = tres * (forca / forca.max() + 0.03) ** -0.55  # amansa os estalos
+    return passa(tres, "lowpass", 3800, 1)[n:2 * n]
 
 
 def bolinha():
@@ -126,9 +181,9 @@ def bolinha():
 
 
 SONS = {
-    "miau1": lambda: miau(2, 0.0, 0.85, 0.03, 0.20),
-    "miau2": lambda: miau(0, 0.2, 1.0, 0.05, 0.30, tom=-2),
-    "miau3": lambda: miau(3, 0.3, 1.25, 0.06, 0.30),
+    "miau1": lambda: miau(2, 0.0, 0.84, -3, 0.015, 0.20, ar=0.6, corte=0.003),
+    "miau2": lambda: miau(0, 0.0, 0.76, -5, 0.015, 0.25, ar=0.6, forma=0.8, firme=0.3),
+    "miau3": lambda: miau(3, 0.42, 1.24, -3.5, 0.015, 0.25, firme=0.5),
     "ronronar": ronronar,
     "comer": comer,
     "bolinha": bolinha,
@@ -168,17 +223,22 @@ def conferir():
         pico = 20 * np.log10(abs(x).max())
         rms = 20 * np.log10(np.sqrt(np.mean(x * x)))
         comeco = int(np.argmax(abs(x) > 10 ** (-50 / 20))) / TAXA
-        print(f"{nome:9} {len(x) / TAXA:.3f} s  pico {pico:6.1f}  rms {rms:6.1f}  volume {volume(x):6.1f} dB", end="")
+        espectro = abs(np.fft.rfft(x))
+        brilho = (espectro * np.fft.rfftfreq(len(x), 1 / TAXA)).sum() / espectro.sum()
+        curto, longo, claro = LIMITES[nome]
+        print(f"{nome:9} {len(x) / TAXA:.3f} s  pico {pico:6.1f}  rms {rms:6.1f}  volume {volume(x):6.1f} dB  brilho {brilho:4.0f} Hz", end="")
+        assert curto <= len(x) / TAXA <= longo and brilho < claro, nome
         assert -16 < pico < -11.5, nome
         if nome in LACOS:
             salto, passo = abs(x[0] - x[-1]), abs(np.diff(x))
             print(f"  emenda {salto:.5f} (salto típico {np.median(passo):.5f}, 99% {np.percentile(passo, 99):.5f})")
             assert salto <= np.percentile(passo, 99), nome
+            quebra = abs(np.diff(x, 2))  # a inclinação também tem de continuar
+            assert abs((x[1] - x[0]) - (x[0] - x[-1])) <= np.percentile(quebra, 99.5), nome
         else:
             print(f"  começa em {comeco * 1000:.0f} ms")
             assert comeco < 0.03 and max(abs(x[0]), abs(x[-1])) < 0.002, nome
-    with wave.open(str(PASTA / "comer.wav"), "rb") as w:
-        assert w.getnframes() == TAXA
+    assert total < 1.8e6
     print(f"total {total / 1e6:.2f} MB")
 
 

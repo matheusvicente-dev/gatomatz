@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import date, datetime
 import json
 import math
 import os
 from pathlib import Path
 import queue
+import threading
 import time
 import tkinter as tk
 from typing import Any
@@ -38,6 +39,7 @@ from sprites import (
 )
 from transitions import Transitions
 from ui_menu import DEFAULT_NAME, NAME_MAX, DarkContextMenu, MenuState, ProfileDialog
+from updates import APP_VERSION, check_latest_version, is_newer, open_download_page
 from win_screen import (
     get_live_taskbar_icon_zones,
     get_screen_metrics,
@@ -239,6 +241,15 @@ class GatoMatzApp:
         self.follow_typing = bool(saved.get("follow_typing", True))
         self.sounds = Sounds(bool(saved.get("sounds", True)))
         self.break_reminder = bool(saved.get("break_reminder", True))
+        self.check_updates = bool(saved.get("check_updates", True))
+        self._update_checked_day = str(saved.get("update_checked_day") or "")
+        self._update_notified = str(saved.get("update_notified") or "")
+        self._update_attempted_day = ""
+        self._checking_update = False
+        self.available_update: str | None = (
+            self._update_notified if is_newer(self._update_notified, APP_VERSION) else None
+        )
+        self.update_status = ""
         self.name = str(saved.get("name") or DEFAULT_NAME)[:NAME_MAX]
         self.birthday = parse_birthday(str(saved.get("birthday") or "")) or ""
         greeted = saved.get("greeted")
@@ -394,6 +405,9 @@ class GatoMatzApp:
                 "follow_typing": self.follow_typing,
                 "sounds": self.sounds.enabled,
                 "break_reminder": self.break_reminder,
+                "check_updates": self.check_updates,
+                "update_checked_day": self._update_checked_day,
+                "update_notified": self._update_notified,
                 "name": self.name,
                 "birthday": self.birthday,
                 "greeted": self.routine.greeted,
@@ -423,6 +437,8 @@ class GatoMatzApp:
             break_reminder=self.break_reminder,
             laser=self.brain.laser,
             name=self.name,
+            check_updates=self.check_updates,
+            available_update=self.available_update,
         )
 
     def _get_menu_state(self) -> MenuState:
@@ -443,6 +459,9 @@ class GatoMatzApp:
             break_reminder=self.break_reminder,
             laser=self.brain.laser,
             name=self.name,
+            check_updates=self.check_updates,
+            available_update=self.available_update,
+            update_status=self.update_status,
         )
 
     def _handle_action(self, action: str, payload: Any = None) -> None:
@@ -476,6 +495,15 @@ class GatoMatzApp:
             self.brain.set_laser(not self.brain.laser)
         elif action == "edit_profile":
             self._edit_profile()
+        elif action == "toggle_check_updates":
+            self.check_updates = not self.check_updates
+            self._save_current_settings()
+        elif action == "check_updates":
+            self._start_update_check(manual=True)
+        elif action == "open_update":
+            open_download_page()
+        elif action == "update_result" and isinstance(payload, tuple) and len(payload) == 2:
+            self._on_update_result(payload[0], bool(payload[1]))
         elif action == "toggle_startup":
             target = (not self.startup_enabled) if payload is None else bool(payload)
             self.set_startup_enabled(target)
@@ -518,10 +546,56 @@ class GatoMatzApp:
             self.tray_icon.set_tooltip(name)
         self._save_current_settings()
 
+    def _maybe_auto_check_updates(self, today: str) -> None:
+        """Check GitHub Releases at most once per day in the background when enabled."""
+        if not (self.enable_tray and not self.demo_state and self.check_updates):
+            return
+        if self._checking_update or today in (self._update_checked_day, self._update_attempted_day):
+            return
+        self._update_attempted_day = today
+        self._start_update_check(manual=False)
+
+    def _start_update_check(self, manual: bool) -> None:
+        if self._checking_update:
+            return
+        self._checking_update = True
+        if manual:
+            self.update_status = "checking"
+
+        def worker() -> None:
+            latest = check_latest_version()
+            self._action_queue.put(("update_result", (latest, manual)))
+
+        threading.Thread(target=worker, name="GatoMatzUpdateCheck", daemon=True).start()
+
+    def _on_update_result(self, latest: str | None, manual: bool) -> None:
+        self._checking_update = False
+        if latest is None:
+            if manual:
+                self.update_status = "error"
+                if self.show_bubbles:
+                    self.brain.tell("update", "Não consegui checar")
+            return
+        self._update_checked_day = date.today().isoformat()
+        if is_newer(latest, APP_VERSION):
+            self.available_update = latest
+            self.update_status = "available"
+            if manual or self._update_notified != latest:
+                self._update_notified = latest
+                if self.show_bubbles and (manual or not is_busy_fullscreen()):
+                    self.brain.tell("update", f"Nova versão v{latest}!")
+        else:
+            self.available_update = None
+            self.update_status = "up_to_date"
+            if manual and self.show_bubbles:
+                self.brain.tell("update", "Já estou atualizado!")
+        self._save_current_settings()
+
     def _follow_routine(self, elapsed: float) -> None:
         """Night naps, greetings and break reminders; a film or a game is never interrupted."""
         now = datetime.now()
         self.brain.night = is_night(now)
+        self._maybe_auto_check_updates(now.date().isoformat())
         if is_busy_fullscreen():
             return
         news = self.routine.due(now, elapsed, seconds_without_input(), self.birthday, self.break_reminder and self.show_bubbles)

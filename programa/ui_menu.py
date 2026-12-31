@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 from routine import parse_birthday
 from sprites import DEFAULT_FPS, FPS_OPTIONS
+from updates import APP_VERSION
 
 TRANSPARENT_KEY = "#ff00ff"
 CARD_BG = "#18181f"
@@ -68,6 +69,9 @@ class MenuState:
     break_reminder: bool = True
     laser: bool = False
     name: str = DEFAULT_NAME
+    check_updates: bool = True
+    available_update: str | None = None
+    update_status: str = ""
 
 
 @dataclass
@@ -274,8 +278,8 @@ class DarkContextMenu:
         caption_h = 16 if state.auto_size else 0
         # Top pad (10) + summon (32+5) + stationary (28+4) + divider (5)
         # + food and toys (16+28+6) + mode (16+28+6) + size (16+28+caption_h+6) + fps (16+28+6) + interact (16+26+5)
-        # + divider (5) + toggles (5*26+4*3+5) + profile (26+5) + divider (5) + quit (28) + bottom pad (10)
-        return 557 + caption_h
+        # + divider (5) + toggles (6*26+5*3+5) + profile (26+3) + update (26+5) + divider (5) + quit (28) + bottom pad (10)
+        return 615 + caption_h
 
     @staticmethod
     def _clamp_position(
@@ -726,6 +730,23 @@ class DarkContextMenu:
                 radius=7,
             )
         )
+        y += 26 + 3
+
+        self._regions.append(
+            _HitRegion(
+                key="check_updates",
+                x1=x_left,
+                y1=y,
+                x2=x_right,
+                y2=y + 26,
+                action="toggle_check_updates",
+                payload=None,
+                kind="toggle",
+                active=state.check_updates,
+                label="Avisar atualizações",
+                radius=7,
+            )
+        )
         y += 26 + 5
 
         self._regions.append(
@@ -740,6 +761,58 @@ class DarkContextMenu:
                 kind="button",
                 active=False,
                 label="Nome e aniversário...",
+                radius=7,
+            )
+        )
+        y += 26 + 3
+
+        if state.available_update:
+            upd_action, upd_label, upd_kind, upd_active = (
+                "open_update",
+                f"Baixar atualização · v{state.available_update}",
+                "segment",
+                True,
+            )
+        elif state.update_status == "checking":
+            upd_action, upd_label, upd_kind, upd_active = (
+                "check_updates",
+                "Verificando atualizações...",
+                "button",
+                False,
+            )
+        elif state.update_status == "up_to_date":
+            upd_action, upd_label, upd_kind, upd_active = (
+                "check_updates",
+                f"Atualizado · v{APP_VERSION}",
+                "button",
+                False,
+            )
+        elif state.update_status == "error":
+            upd_action, upd_label, upd_kind, upd_active = (
+                "check_updates",
+                "Sem conexão · tentar de novo",
+                "button",
+                False,
+            )
+        else:
+            upd_action, upd_label, upd_kind, upd_active = (
+                "check_updates",
+                f"Verificar atualizações · v{APP_VERSION}",
+                "button",
+                False,
+            )
+        self._regions.append(
+            _HitRegion(
+                key="update",
+                x1=x_left,
+                y1=y,
+                x2=x_right,
+                y2=y + 26,
+                action=upd_action,
+                payload=None,
+                kind=upd_kind,
+                active=upd_active,
+                label=upd_label,
                 radius=7,
             )
         )

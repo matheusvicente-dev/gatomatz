@@ -10,6 +10,7 @@ import threading
 from typing import Any, Callable
 
 from sprites import DEFAULT_FPS, FPS_OPTIONS
+from updates import APP_VERSION
 
 WM_NULL = 0x0000
 WM_DESTROY = 0x0002
@@ -217,6 +218,8 @@ class TrayState:
     break_reminder: bool = True
     laser: bool = False
     name: str = "Matz"
+    check_updates: bool = True
+    available_update: str | None = None
 
 
 class SystemTrayIcon:
@@ -456,8 +459,31 @@ class SystemTrayIcon:
             actions[1010] = ("toggle_startup", None)
             _user32.AppendMenuW(menu, startup_flags, 1010, "Iniciar com o Windows")
 
+            updates_flags = MF_STRING | (
+                MF_CHECKED if state.check_updates else MF_UNCHECKED
+            )
+            actions[1046] = ("toggle_check_updates", None)
+            _user32.AppendMenuW(menu, updates_flags, 1046, "Avisar atualizações")
+
             actions[1045] = ("edit_profile", None)
             _user32.AppendMenuW(menu, MF_STRING, 1045, "Nome e aniversário...")
+
+            if state.available_update:
+                actions[1047] = ("open_update", None)
+                _user32.AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    1047,
+                    f"Baixar atualização (v{state.available_update})",
+                )
+            else:
+                actions[1047] = ("check_updates", None)
+                _user32.AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    1047,
+                    f"Verificar atualizações (v{APP_VERSION})",
+                )
 
             _user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             actions[1011] = ("quit", None)

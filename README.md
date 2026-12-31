@@ -38,16 +38,17 @@ No menu você escolhe:
 - **Modo**: passear pela tela toda ou ficar só no chão da tela. Nos dois, ele pula em cima das janelas abertas; na tela toda, também se pendura no topo
 - **Tamanho**: pequeno, médio, grande ou automático
 - **Fluidez**: 24, 30, 60, 120 ou 144 quadros por segundo (menos quadros gasta menos processador)
-- **Ficar Parado**, **Mostrar falas**, **Companhia ao digitar** e **Iniciar com o Windows**
+- **Ficar Parado**, **Mostrar falas**, **Companhia ao digitar**, **Iniciar com o Windows** e **Avisar atualizações**
 - **Sons**: miado, ronronar, comida e bolinha, só quando você interage com ele
 - **Lembrete de pausa**: depois de 50 minutos seguidos no computador, ele sugere água ou um descanso (precisa de *Mostrar falas* ligado)
 - **Nome e aniversário**: ele se chama Matz, mas você pode trocar. No seu aniversário, no Natal e no Ano Novo ele dá parabéns
+- **Atualizações**: verifica no GitHub (no máximo uma vez por dia, se *Avisar atualizações* estiver ligado, ou quando você clicar no menu) se saiu uma versão nova e abre a página de download quando você escolher
 
 De manhã ele dá bom dia, e à noite dorme bem mais.
 
 **Para remover:** desligue *Iniciar com o Windows*, escolha *Fechar gatinho* e apague o `GatoMatz.exe`. As preferências ficam em `%APPDATA%\GatoMatz`, que também pode ser apagada.
 
-O GatoMatz não usa a internet e não coleta nenhum dado. Para andar em cima das janelas, ele só olha a posição delas, nunca o título nem o conteúdo. Para saber onde você está digitando, ele só olha a posição do cursor de texto, nunca as teclas nem o que está escrito. Para o lembrete de pausa, ele só pergunta ao Windows há quanto tempo o mouse e o teclado estão parados. O nome e o aniversário ficam só no seu computador, em `%APPDATA%\GatoMatz`.
+O GatoMatz não coleta nenhum dado. A única consulta à internet é checar no GitHub o número da última versão lançada (pode ser desligada em *Avisar atualizações* no menu). Para andar em cima das janelas, ele só olha a posição delas, nunca o título nem o conteúdo. Para saber onde você está digitando, ele só olha a posição do cursor de texto, nunca as teclas nem o que está escrito. Para o lembrete de pausa, ele só pergunta ao Windows há quanto tempo o mouse e o teclado estão parados. O nome e o aniversário ficam só no seu computador, em `%APPDATA%\GatoMatz`.
 
 ## O que tem em cada pasta
 
@@ -84,6 +85,7 @@ Arquivos do `programa/`:
 - `sprites.py`: lê os quadros de `imagens/` só quando são necessários
 - `routine.py`: a hora do dia, as datas especiais e o lembrete de pausa
 - `sounds.py`: toca os sons
+- `updates.py`: verifica se saiu versão nova no GitHub Releases via WinHTTP
 - `ui_menu.py`, `win_tray.py`, `win_window.py`, `win_screen.py`: menu, ícone perto do relógio, janela e barra de tarefas
 
 O gato tem 35 animações e 48 transições, feitas a 144 quadros por segundo no Blender 5.3. Para gerar as imagens de novo:

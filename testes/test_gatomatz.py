@@ -571,6 +571,7 @@ class TestWinScreenAndNoWindowEnumeration(unittest.TestCase):
             "transitions.py",
             "routine.py",
             "sounds.py",
+            "updates.py",
         ):
             with open(os.path.join(APP_DIR, fname), "r", encoding="utf-8") as fh:
                 src = fh.read()
@@ -2950,6 +2951,141 @@ class TestRoutineAndSounds(unittest.TestCase):
                 self.assertEqual((app.name, app.birthday, app.break_reminder), ("Bola de Neve", "07/03", False))
             finally:
                 app.close()
+
+    def test_update_version_parsing_and_location_validation(self) -> None:
+        import updates
+
+        self.assertEqual(updates.parse_version("v1.5.0"), (1, 5, 0))
+        self.assertEqual(updates.parse_version("1.10"), (1, 10))
+        for bad in ("", "abc", "v1.5.0-beta", "1..2", "v1.5.0/evil"):
+            self.assertIsNone(updates.parse_version(bad), bad)
+
+        self.assertTrue(updates.is_newer("1.6.0", "1.5.0"))
+        self.assertTrue(updates.is_newer("1.10.0", "1.9.9"))
+        self.assertTrue(updates.is_newer("2.0", "1.9.9"))
+        self.assertFalse(updates.is_newer("1.5.0", "1.5.0"))
+        self.assertFalse(updates.is_newer("1.5", "1.5.0"))
+        self.assertFalse(updates.is_newer("1.4.9", "1.5.0"))
+
+        self.assertEqual(
+            updates.extract_release_version("https://github.com/matheusvicente-dev/gatomatz/releases/tag/v1.6.0"),
+            "1.6.0",
+        )
+        self.assertEqual(
+            updates.extract_release_version("https://github.com/matheusvicente-dev/gatomatz/releases/tag/v1.6.0?ref=x#top"),
+            "1.6.0",
+        )
+        self.assertEqual(
+            updates.extract_release_version("/matheusvicente-dev/gatomatz/releases/tag/v2.0.1"),
+            "2.0.1",
+        )
+        for bad_loc in (
+            "https://evil.com/matheusvicente-dev/gatomatz/releases/tag/v9.9.9",
+            "https://github.com/other/gatomatz/releases/tag/v9.9.9",
+            "https://github.com/matheusvicente-dev/gatomatz/releases",
+            "https://github.com/matheusvicente-dev/gatomatz/releases/tag/v1.6.0-rc1",
+        ):
+            self.assertIsNone(updates.extract_release_version(bad_loc), bad_loc)
+
+    def test_update_check_flow_menu_and_persistence(self) -> None:
+        import tempfile
+
+        import main
+        import updates
+
+        def drain_until_done(app: main.GatoMatzApp) -> None:
+            deadline = time.monotonic() + 2.0
+            while app._checking_update and time.monotonic() < deadline:
+                app._drain_tray_actions()
+                time.sleep(0.01)
+            app._drain_tray_actions()
+            self.assertFalse(app._checking_update)
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(main, "is_busy_fullscreen", return_value=False):
+            path = os.path.join(tmp, "s.json")
+            app = main.GatoMatzApp(size_name="small", enable_tray=False, persist_settings=True, settings_path=path)
+            try:
+                self.assertTrue(app.check_updates)
+                self.assertIsNone(app.available_update)
+
+                with mock.patch.object(main, "check_latest_version", return_value="99.0.0"):
+                    app._handle_action("check_updates")
+                    drain_until_done(app)
+                self.assertEqual(app.available_update, "99.0.0")
+                self.assertIn(("update", "Nova versão v99.0.0!"), app.brain._news)
+                app.brain._news.clear()
+
+                # Menu exposes open_update highlighted and calls open_download_page on click
+                app.context_menu.show(200, 200, 1920, 1080)
+                upd_region = next(r for r in app.context_menu._regions if r.key == "update")
+                self.assertEqual(upd_region.action, "open_update")
+                self.assertTrue(upd_region.active)
+                self.assertEqual(app.context_menu._regions[-1].y2 + 10, app.context_menu._height)
+                app.context_menu.hide()
+
+                with mock.patch.object(main, "open_download_page", return_value=True) as mocked_open:
+                    app._handle_action("open_update")
+                    mocked_open.assert_called_once()
+
+                # Offline error on manual check preserves state and sets error status
+                with mock.patch.object(main, "check_latest_version", return_value=None):
+                    app._handle_action("check_updates")
+                    drain_until_done(app)
+                self.assertEqual(app.update_status, "error")
+                self.assertIn(("update", "Não consegui checar"), app.brain._news)
+                app.brain._news.clear()
+
+                # Up to date clears available_update
+                with mock.patch.object(main, "check_latest_version", return_value=updates.APP_VERSION):
+                    app._handle_action("check_updates")
+                    drain_until_done(app)
+                self.assertIsNone(app.available_update)
+                self.assertEqual(app.update_status, "up_to_date")
+                self.assertIn(("update", "Já estou atualizado!"), app.brain._news)
+
+                # Re-notify a newer version then persist toggle off
+                with mock.patch.object(main, "check_latest_version", return_value="99.0.0"):
+                    app._handle_action("check_updates")
+                    drain_until_done(app)
+                app._handle_action("toggle_check_updates")
+                self.assertFalse(app.check_updates)
+            finally:
+                app.close()
+
+            # Restart preserves check_updates=False and remembers available_update without hitting network
+            app = main.GatoMatzApp(size_name="small", enable_tray=False, persist_settings=True, settings_path=path)
+            try:
+                self.assertFalse(app.check_updates)
+                self.assertEqual(app.available_update, "99.0.0")
+                with mock.patch.object(main, "check_latest_version") as mocked_net:
+                    app.enable_tray = True  # simulate real run
+                    app._maybe_auto_check_updates("2099-01-01")
+                    mocked_net.assert_not_called()
+            finally:
+                app.close()
+
+            # Auto-check offline tries only once per day (no 3s retry storm)
+            app = main.GatoMatzApp(size_name="small", enable_tray=False, persist_settings=False)
+            try:
+                app.enable_tray = True
+                with mock.patch.object(main, "check_latest_version", return_value=None) as mocked_net:
+                    app._maybe_auto_check_updates("2099-01-02")
+                    drain_until_done(app)
+                    app._maybe_auto_check_updates("2099-01-02")
+                    drain_until_done(app)
+                    self.assertEqual(mocked_net.call_count, 1)
+            finally:
+                app.close()
+
+    def test_criar_exe_blocks_reusing_old_release_tag(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("criar_exe", os.path.join(PROJECT_ROOT, "ferramentas", "criar_exe.py"))
+        criar_exe = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(criar_exe)
+        with mock.patch.object(criar_exe, "APP_VERSION", "1.4.0"):
+            with self.assertRaises(SystemExit):
+                criar_exe._check_version_tag()
 
 
 if __name__ == "__main__":

@@ -116,8 +116,8 @@ def ronronar():
     molde *= np.minimum(1, (tam / TAXA - k) / 0.01)
     # começo, duração, força, pulsos por segundo, tom, trecho: inspira, expira, inspira, expira
     for sopro, (inicio, dura, forca, ritmo, tom, trecho) in enumerate((
-            (0.0, 1.75, 0.65, 26.5, 1.0, 0.0), (1.85, 2.1, 1.0, 23.5, -1.0, 1.1),
-            (4.1, 1.6, 0.58, 27.0, 1.3, 0.0), (5.8, 2.1, 0.92, 24.0, -0.8, 2.3))):
+            (0.0, 1.83, 0.65, 26.5, 1.0, 0.0), (1.85, 2.23, 1.0, 23.5, -1.0, 1.1),
+            (4.1, 1.68, 0.58, 27.0, 1.3, 0.0), (5.8, 2.18, 0.92, 24.0, -0.8, 2.3))):
         fonte = passa(tomada("cat/purr", sopro % 3, dur=5.0)[:int(4.3 * TAXA)], "highpass", 50)
         energia = suave(fonte ** 2, 60)
         t = deriva = 0.0
@@ -129,7 +129,7 @@ def ronronar():
             pulso = centro - janela + int(np.argmax(energia[max(0, centro - janela):centro + janela]))
             pulso = max(0, pulso - int(ataque * TAXA))
             g = np.interp(pulso + np.arange(tam) * 2 ** (tom / 12), np.arange(len(fonte)), fonte) * molde
-            g *= max(sopra, 0.12) * forca * 10 ** (np.clip(sorte.normal(0, 1.5), -3, 3) / 20) / np.sqrt((g * g).sum())
+            g *= max(sopra, 0.2) * forca * 10 ** (np.clip(sorte.normal(0, 1.5), -3, 3) / 20) / np.sqrt((g * g).sum())
             np.add.at(laco, (int((inicio + t) * TAXA) + np.arange(tam)) % n, g)
             deriva = 0.8 * deriva + sorte.normal(0, 0.025)
             t += (1 + deriva + sorte.normal(0, 0.05)) / ritmo
